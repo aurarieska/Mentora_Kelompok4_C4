@@ -1,0 +1,8 @@
+.env
+.env.test
+logs/
+coverage.out
+*.log
+*.exe
+mentora
+tmp/

@@ -16,3 +16,8 @@ type Mentor struct {
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
+
+type UpdateQuotaRequest struct {
+	Quota   *int `json:"quota"   validate:"required,quota"`
+	Version *int `json:"version" validate:"required,min=1"`
+}

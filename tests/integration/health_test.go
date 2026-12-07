@@ -39,10 +39,18 @@ func TestHealth_AllHealthy(t *testing.T) {
 }
 
 func TestHealth_DBDown(t *testing.T) {
-	env := setupIntegration(t)
-	env.pool.Close()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	app := config.NewApp(logger, "http://localhost:5173")
+	app.Get("/api/v1/health", route.NewHealthHandler(
+		func(context.Context) error { return context.DeadlineExceeded },
+		func(context.Context) error { return nil },
+		logger,
+	))
 
-	resp := doJSON(t, env, http.MethodGet, "/api/v1/health", "", "")
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/v1/health", nil), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}

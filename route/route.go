@@ -42,9 +42,7 @@ func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
 	}
 }
 
-// Register mendaftarkan seluruh rute API v1 (Push 1–6).
-// Parameter service selain authSvc boleh nil pada test lama (Push 2) agar
-// kompatibel mundur.
+// Register mendaftarkan seluruh rute API v1 (Push 1–7).
 func Register(
 	app *fiber.App,
 	authSvc *service.AuthService,
@@ -53,6 +51,7 @@ func Register(
 	adminMentorSvc *service.AdminMentorService,
 	mentorListSvc *service.MentorListService,
 	mentorMenteesSvc *service.MentorMenteesService,
+	enrollmentSvc *service.EnrollmentService,
 	perms *helper.PermissionSet,
 	healthHandler fiber.Handler,
 	jwtSecret, jwtIssuer string,
@@ -110,5 +109,15 @@ func Register(
 		admin.Get("/mentors", adminMentorSvc.ListHandler)
 		admin.Patch("/mentors/:id", adminMentorSvc.UpdateHandler)
 		admin.Delete("/mentors/:id", adminMentorSvc.DeleteHandler)
+	}
+
+	// Push 7 — Enrollment (peserta pilih mentor, lihat milik sendiri, admin lihat semua).
+	if enrollmentSvc != nil && perms != nil {
+		enrollments := api.Group("/enrollments", requireAuth)
+		enrollments.Post("/", middleware.RequirePermission(perms, "enrollment:create"), enrollmentSvc.EnrollHandler)
+		enrollments.Get("/mine", middleware.RequirePermission(perms, "enrollment:read-own"), enrollmentSvc.MineHandler)
+
+		adminEnroll := api.Group("/admin/enrollments", requireAuth, middleware.RequirePermission(perms, "enrollment:read-all"))
+		adminEnroll.Get("/", enrollmentSvc.AdminListHandler)
 	}
 }

@@ -65,6 +65,7 @@ func run(logger *slog.Logger) error {
 	mentorRepo := repository.NewMentorRepository(pool)
 	categoryRepo := repository.NewCategoryRepository(pool)
 	roleRepo := repository.NewRoleRepository(pool)
+	enrollRepo := repository.NewEnrollmentRepository(pool)
 	txManager := repository.NewTxManager(pool)
 
 	// --- RBAC: load PermissionSet sekali saat startup, fail closed (MD §2) ---
@@ -87,6 +88,7 @@ func run(logger *slog.Logger) error {
 	adminMentorSvc := service.NewAdminMentorService(txManager, userRepo, categoryRepo, mentorRepo)
 	mentorListSvc := service.NewMentorListService(categoryRepo, mentorRepo)
 	mentorMenteesSvc := service.NewMentorMenteesService(mentorRepo, mentorRepo)
+	enrollmentSvc := service.NewEnrollmentService(txManager, userRepo, categoryRepo, mentorRepo, enrollRepo)
 
 	app := config.NewApp(logger, config.GetEnv("ALLOWED_ORIGINS", "http://localhost:5173"))
 	route.Register(
@@ -97,6 +99,7 @@ func run(logger *slog.Logger) error {
 		adminMentorSvc,
 		mentorListSvc,
 		mentorMenteesSvc,
+		enrollmentSvc,
 		permSet,
 		route.NewHealthHandler(pool.Ping, logger),
 		jwtSecret,

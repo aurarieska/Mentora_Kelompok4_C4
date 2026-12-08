@@ -185,7 +185,7 @@ func TestAuthHTTPPipeline(t *testing.T) {
 
 	app := config.NewApp(logger, "*")
 	ok := func(context.Context) error { return nil }
-	Register(app, authSvc, nil, nil, nil, nil, nil, nil, NewHealthHandler(ok, logger), secret, issuer)
+	Register(app, authSvc, nil, nil, nil, nil, nil, nil, nil, NewHealthHandler(ok, logger), secret, issuer)
 
 	doReq := func(method, path, body, bearer string) (*http.Response, []byte) {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
@@ -352,7 +352,7 @@ func TestPush6HTTPPipeline(t *testing.T) {
 
 	app := config.NewApp(logger, "http://localhost:5173")
 	ok := func(context.Context) error { return nil }
-	Register(app, authSvc, nil, nil, nil, listSvc, menteesSvc, perms, NewHealthHandler(ok, logger), secret, issuer)
+	Register(app, authSvc, nil, nil, nil, listSvc, menteesSvc, nil, perms, NewHealthHandler(ok, logger), secret, issuer)
 
 	pesertaTok, _ := helper.GenerateAccessToken(50, "peserta", secret, issuer, 15)
 	mentorOwnerTok, _ := helper.GenerateAccessToken(10, "mentor", secret, issuer, 15)

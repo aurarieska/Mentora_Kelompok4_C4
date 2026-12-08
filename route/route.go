@@ -9,7 +9,6 @@ import (
 
 	"mentora/app/model"
 	"mentora/app/service"
-	"mentora/helper"
 	"mentora/middleware"
 )
 
@@ -38,10 +37,14 @@ func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
 	}
 }
 
-// Register memasang rute Push 1 (health) dan Push 2 (auth).
+// Register mendaftarkan seluruh rute API v1.
+// Push 4 menambahkan mentorSvc untuk /mentors/me, /mentors/:id, /mentors/:id/quota.
+// mentorSvc boleh nil pada test lama yang hanya menguji alur auth (Push 2) —
+// handler mentor baru dibind, tetapi tidak akan dipanggil.
 func Register(
 	app *fiber.App,
 	authSvc *service.AuthService,
+	mentorSvc *service.MentorService,
 	healthHandler fiber.Handler,
 	jwtSecret, jwtIssuer string,
 ) {
@@ -56,47 +59,13 @@ func Register(
 	auth.Post("/refresh", authSvc.RefreshHandler)
 	auth.Post("/logout", requireAuth, authSvc.LogoutHandler)
 	auth.Get("/me", requireAuth, authSvc.MeHandler)
-}
 
-// RegisterCategoryRoutes memasang endpoint /categories (Push 3).
-func RegisterCategoryRoutes(
-	app *fiber.App,
-	categorySvc *service.CategoryService,
-	permSet *helper.PermissionSet,
-	jwtSecret, jwtIssuer string,
-) {
-	api := app.Group("/api/v1")
-	requireAuth := middleware.RequireAuth(jwtSecret, jwtIssuer)
-
-	categories := api.Group("/categories", requireAuth)
-
-	read := middleware.RequirePermission(permSet, "mentor:read")
-	manage := middleware.RequirePermission(permSet, "category:manage")
-
-	categories.Get("/", read, categorySvc.ListHandler)
-	categories.Get("/:id", read, categorySvc.DetailHandler)
-	categories.Post("/", manage, categorySvc.CreateHandler)
-	categories.Put("/:id", manage, categorySvc.UpdateHandler)
-	categories.Delete("/:id", manage, categorySvc.DeleteHandler)
-}
-
-// RegisterMentorRoutes memasang endpoint /mentors (Push 4).
-// /mentors/me WAJIB didaftarkan sebelum /mentors/:id.
-func RegisterMentorRoutes(
-	app *fiber.App,
-	mentorSvc *service.MentorService,
-	permSet *helper.PermissionSet,
-	jwtSecret, jwtIssuer string,
-) {
-	api := app.Group("/api/v1")
-	requireAuth := middleware.RequireAuth(jwtSecret, jwtIssuer)
-
-	mentors := api.Group("/mentors", requireAuth)
-
-	read := middleware.RequirePermission(permSet, "mentor:read")
-	quotaOwn := middleware.RequirePermission(permSet, "quota:update-own")
-
-	mentors.Get("/me", quotaOwn, mentorSvc.MeHandler)
-	mentors.Get("/:id", read, mentorSvc.DetailHandler)
-	mentors.Patch("/:id/quota", quotaOwn, mentorSvc.UpdateQuotaHandler)
+	if mentorSvc != nil {
+		// PATEN (MD §4 catatan routing): /mentors/me WAJIB didaftarkan SEBELUM
+		// /mentors/:id karena Fiber mencocokkan rute pertama yang sesuai.
+		mentors := api.Group("/mentors", requireAuth)
+		mentors.Get("/me", mentorSvc.MeHandler)
+		mentors.Get("/:id", mentorSvc.DetailHandler)
+		mentors.Patch("/:id/quota", mentorSvc.UpdateQuotaHandler)
+	}
 }

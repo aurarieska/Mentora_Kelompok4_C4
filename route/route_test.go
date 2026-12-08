@@ -155,7 +155,9 @@ func TestAuthHTTPPipeline(t *testing.T) {
 
 	app := config.NewApp(logger, "*")
 	ok := func(context.Context) error { return nil }
-	Register(app, authSvc, NewHealthHandler(ok, logger), secret, issuer)
+	// Push 4: Register signature bertambah mentorSvc. Test ini hanya menguji alur
+	// auth (Push 2); mentorSvc nil tidak dibind → aman untuk test ini.
+	Register(app, authSvc, nil, NewHealthHandler(ok, logger), secret, issuer)
 
 	doReq := func(method, path, body, bearer string) (*http.Response, []byte) {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))

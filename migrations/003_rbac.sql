@@ -75,5 +75,5 @@ END$$;
 
 -- Seed admin. Placeholder <BCRYPT_HASH_COST_12> WAJIB diganti lebih dulu.
 INSERT INTO users (name, email, role, password_hash)
-VALUES ('Administrator', 'admin@mentora.local', 'admin', '$2a$12$icaB0Qfgiu5d1oGH1pnbR.KjStTpCaJ73j/cQ7UKSuOMe6j5fH.1K') //pw : AdminMentora123!
+VALUES ('Administrator', 'admin@mentora.local', 'admin', '$2a$12$icaB0Qfgiu5d1oGH1pnbR.KjStTpCaJ73j/cQ7UKSuOMe6j5fH.1K') -- pw : AdminMentora123!
 ON CONFLICT DO NOTHING;

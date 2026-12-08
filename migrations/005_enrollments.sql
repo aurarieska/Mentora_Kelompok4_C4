@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS enrollments (
+CREATE TABLE enrollments (
   id                  SERIAL PRIMARY KEY,
   participant_id      INT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
   category_id         INT NOT NULL REFERENCES categories(id) ON DELETE RESTRICT,
@@ -10,4 +10,4 @@ CREATE TABLE IF NOT EXISTS enrollments (
   CONSTRAINT fk_enrollments_mentor_category FOREIGN KEY (mentor_id, category_id)
     REFERENCES mentors (id, category_id) ON DELETE RESTRICT
 );
-CREATE INDEX IF NOT EXISTS idx_enrollments_mentor ON enrollments (mentor_id, created_at DESC, id DESC);
+CREATE INDEX idx_enrollments_mentor ON enrollments (mentor_id, created_at DESC, id DESC);

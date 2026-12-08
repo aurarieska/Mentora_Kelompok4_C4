@@ -1,8 +1,6 @@
 package service
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"strconv"
 
@@ -13,161 +11,173 @@ import (
 	"mentora/helper"
 )
 
-type MentorStore interface {
-	FindByID(ctx context.Context, id int) (model.Mentor, error)
-	FindByUserID(ctx context.Context, userID int) (model.Mentor, error)
-	UpdateQuota(ctx context.Context, id, quota, version int) (model.Mentor, error)
-}
+const roleMentor = "mentor"
 
-type updateQuotaPayload struct {
-	Quota   *json.RawMessage `json:"quota"`
-	Version *json.RawMessage `json:"version"`
-}
-
+// MentorService menangani endpoint profil mentor + ubah kuota (Push 4).
 type MentorService struct {
-	mentors MentorStore
+	mentorRepo *repository.MentorRepository
 }
 
-func NewMentorService(mentors MentorStore) *MentorService {
-	return &MentorService{mentors: mentors}
+func NewMentorService(mentorRepo *repository.MentorRepository) *MentorService {
+	return &MentorService{mentorRepo: mentorRepo}
 }
 
-func (s *MentorService) Me(ctx context.Context, userID int) (model.Mentor, error) {
-	m, err := s.mentors.FindByUserID(ctx, userID)
+// MeHandler → GET /mentors/me. Return profil mentor yang sedang login.
+// Non-mentor → 404 MENTOR_NOT_FOUND (checklist Push 4).
+func (s *MentorService) MeHandler(c *fiber.Ctx) error {
+	if helper.GetUserRole(c) != roleMentor {
+		return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+	}
+	userID := helper.GetUserID(c)
+	m, err := s.mentorRepo.FindByUserID(c.UserContext(), userID)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			return model.Mentor{}, helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "profil mentor tidak ditemukan")
+			return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
 		}
-		return model.Mentor{}, err
+		return err
 	}
-	return m, nil
+	return helper.Success(c, fiber.StatusOK, "", mentorMeView(&m))
 }
 
-func (s *MentorService) Detail(ctx context.Context, id int) (model.Mentor, error) {
-	m, err := s.mentors.FindByID(ctx, id)
+// DetailHandler → GET /mentors/:id. Mentor aktif saja.
+// Mentor nonaktif → 404 (MD §5 + checklist Push 4).
+func (s *MentorService) DetailHandler(c *fiber.Ctx) error {
+	id, ok := parseMentorIDParam(c.Params("id"))
+	if !ok {
+		return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+	}
+	m, err := s.mentorRepo.FindByID(c.UserContext(), id)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			return model.Mentor{}, helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+			return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
 		}
-		return model.Mentor{}, err
+		return err
 	}
+	// Mentor nonaktif = tidak terlihat untuk endpoint publik.
 	if !m.IsActive {
-		return model.Mentor{}, helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+		return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
 	}
-	return m, nil
+	return helper.Success(c, fiber.StatusOK, "", mentorDetailView(&m))
 }
 
-func (s *MentorService) UpdateQuota(ctx context.Context, actorUserID int, actorRole string, mentorID, quota, version int) (model.Mentor, error) {
-	if err := ValidateQuotaRange(quota); err != nil {
-		return model.Mentor{}, helper.NewValidationError(map[string]string{
+// UpdateQuotaHandler → PATCH /mentors/:id/quota.
+//
+// Urutan keputusan PATEN (MD §3.3 poin 6):
+//   1. ValidateQuotaRange        → 422 VALIDATION_FAILED
+//   2. FindByID                  → 404 MENTOR_NOT_FOUND
+//   3. IsMentorOwner             → 403 NOT_OWNER
+//   4. UpdateQuota (atomik)      → sentinel → 409:
+//        ErrVersionConflict      → VERSION_CONFLICT
+//        ErrQuotaBelowCurrent    → QUOTA_BELOW_CURRENT
+func (s *MentorService) UpdateQuotaHandler(c *fiber.Ctx) error {
+	if helper.GetUserRole(c) != roleMentor {
+		return helper.NewError(fiber.StatusForbidden, "FORBIDDEN", "izin tidak mencukupi")
+	}
+
+	id, ok := parseMentorIDParam(c.Params("id"))
+	if !ok {
+		return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+	}
+
+	var req model.UpdateQuotaRequest
+	if err := helper.ParseAndValidate(c, &req); err != nil {
+		return err
+	}
+	newQuota := *req.Quota
+	currentVersion := *req.Version
+
+	// 1. ValidateQuotaRange (422).
+	if err := ValidateQuotaRange(newQuota); err != nil {
+		return helper.NewValidationError(map[string]string{
 			"quota": err.Error(),
 		})
 	}
 
-	existing, err := s.mentors.FindByID(ctx, mentorID)
+	// 2. FindByID (404).
+	m, err := s.mentorRepo.FindByID(c.UserContext(), id)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			return model.Mentor{}, helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+			return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
 		}
-		return model.Mentor{}, err
+		return err
 	}
 
-	if !IsMentorOwner(actorUserID, actorRole, existing.UserID) {
-		return model.Mentor{}, helper.NewError(fiber.StatusForbidden, "NOT_OWNER", "anda bukan pemilik data mentor ini")
+	// 3. IsMentorOwner (403 NOT_OWNER).
+	if !isMentorOwner(m.UserID, helper.GetUserID(c)) {
+		return helper.NewError(fiber.StatusForbidden, "NOT_OWNER", "anda bukan pemilik mentor ini")
 	}
 
-	updated, err := s.mentors.UpdateQuota(ctx, mentorID, quota, version)
+	// 4. UpdateQuota → sentinel → 409.
+	updated, err := s.mentorRepo.UpdateQuota(c.UserContext(), id, newQuota, currentVersion)
 	if err != nil {
 		switch {
 		case errors.Is(err, repository.ErrNotFound):
-			return model.Mentor{}, helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+			return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
 		case errors.Is(err, repository.ErrVersionConflict):
-			return model.Mentor{}, helper.NewError(fiber.StatusConflict, "VERSION_CONFLICT", "versi data kuota sudah usang, silakan muat ulang profil")
+			return helper.NewError(fiber.StatusConflict, "VERSION_CONFLICT",
+				"data kuota sudah berubah, muat ulang lalu coba lagi")
 		case errors.Is(err, repository.ErrQuotaBelowCurrent):
-			return model.Mentor{}, helper.NewError(fiber.StatusConflict, "QUOTA_BELOW_CURRENT", "kuota baru tidak boleh kurang dari jumlah peserta saat ini")
+			return helper.NewError(fiber.StatusConflict, "QUOTA_BELOW_CURRENT",
+				"kuota baru tidak boleh lebih kecil dari jumlah peserta saat ini")
 		default:
-			return model.Mentor{}, err
+			return err
 		}
 	}
-
-	return updated, nil
+	return helper.Success(c, fiber.StatusOK, "kuota berhasil diperbarui", mentorQuotaView(&updated))
 }
 
-func (s *MentorService) MeHandler(c *fiber.Ctx) error {
-	userID := helper.GetUserID(c)
-	m, err := s.Me(c.UserContext(), userID)
-	if err != nil {
-		return err
-	}
-	return helper.Success(c, fiber.StatusOK, "", m)
-}
-
-func (s *MentorService) DetailHandler(c *fiber.Ctx) error {
-	id, err := parseMentorIDParam(c, "id")
-	if err != nil {
-		return err
-	}
-	m, err := s.Detail(c.UserContext(), id)
-	if err != nil {
-		return err
-	}
-	return helper.Success(c, fiber.StatusOK, "", m)
-}
-
-func (s *MentorService) UpdateQuotaHandler(c *fiber.Ctx) error {
-	id, err := parseMentorIDParam(c, "id")
-	if err != nil {
-		return err
-	}
-
-	var raw updateQuotaPayload
-	if err := json.Unmarshal(c.Body(), &raw); err != nil || raw.Quota == nil || raw.Version == nil {
-		return helper.NewError(fiber.StatusBadRequest, "INVALID_JSON", "format JSON tidak valid")
-	}
-
-	quota, ok := parseStrictInt(*raw.Quota)
-	if !ok {
-		return helper.NewError(fiber.StatusBadRequest, "INVALID_JSON", "quota harus berupa bilangan bulat")
-	}
-
-	version, ok := parseStrictInt(*raw.Version)
-	if !ok || version < 1 {
-		fields := map[string]string{}
-		if !ok {
-			fields["version"] = "harus berupa bilangan bulat"
-		} else {
-			fields["version"] = "minimal 1"
-		}
-		return helper.NewValidationError(fields)
-	}
-
-	updated, err := s.UpdateQuota(
-		c.UserContext(),
-		helper.GetUserID(c),
-		helper.GetUserRole(c),
-		id,
-		quota,
-		version,
-	)
-	if err != nil {
-		return err
-	}
-
-	return helper.Success(c, fiber.StatusOK, "kuota diperbarui", updated)
-}
-
-func parseStrictInt(raw json.RawMessage) (int, bool) {
-	var v int
-	if err := json.Unmarshal(raw, &v); err != nil {
+// parseMentorIDParam parse path param ":id" menjadi int positif.
+// Format tidak valid / <=0 diperlakukan sebagai "tidak ditemukan" (404).
+// Dinamai beda dari parseIDParam di category_service.go agar tidak bentrok
+// (yang itu hardcoded return CATEGORY_NOT_FOUND).
+func parseMentorIDParam(raw string) (int, bool) {
+	id, err := strconv.Atoi(raw)
+	if err != nil || id <= 0 {
 		return 0, false
 	}
-	return v, true
+	return id, true
 }
 
-func parseMentorIDParam(c *fiber.Ctx, name string) (int, error) {
-	id, err := strconv.Atoi(c.Params(name))
-	if err != nil || id <= 0 {
-		return 0, helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
+// isMentorOwner cek kepemilikan baris mentor (MD §2 + §3.3).
+func isMentorOwner(mentorUserID, authUserID int) bool {
+	return authUserID != 0 && mentorUserID == authUserID
+}
+
+// --- view helpers ---------------------------------------------------------
+
+func mentorMeView(m *model.Mentor) fiber.Map {
+	return fiber.Map{
+		"id":              m.ID,
+		"user_id":         m.UserID,
+		"name":            m.Name,
+		"email":           m.Email,
+		"category_id":     m.CategoryID,
+		"bio":             m.Bio,
+		"quota":           m.Quota,
+		"enrolled_count":  m.EnrolledCount,
+		"remaining_quota": RemainingQuota(m.Quota, m.EnrolledCount),
+		"version":         m.Version,
+		"is_active":       m.IsActive,
 	}
-	return id, nil
+}
+
+func mentorDetailView(m *model.Mentor) fiber.Map {
+	return fiber.Map{
+		"id":              m.ID,
+		"name":            m.Name,
+		"category_id":     m.CategoryID,
+		"bio":             m.Bio,
+		"quota":           m.Quota,
+		"enrolled_count":  m.EnrolledCount,
+		"remaining_quota": RemainingQuota(m.Quota, m.EnrolledCount),
+	}
+}
+
+func mentorQuotaView(m *model.Mentor) fiber.Map {
+	return fiber.Map{
+		"id":             m.ID,
+		"quota":          m.Quota,
+		"enrolled_count": m.EnrolledCount,
+		"version":        m.Version,
+	}
 }

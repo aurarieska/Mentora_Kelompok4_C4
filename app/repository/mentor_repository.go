@@ -3,8 +3,6 @@ package repository
 import (
 	"context"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +12,7 @@ import (
 
 var (
 	ErrVersionConflict   = errors.New("mentor version conflict")
+	ErrMentorHasMentees  = errors.New("mentor has mentees")
 	ErrQuotaBelowCurrent = errors.New("quota below current enrolled count")
 )
 
@@ -191,10 +190,8 @@ func (r *MentorRepository) UpdateQuota(ctx context.Context, id, quota, version i
 	if err == nil {
 		return m, nil
 	}
-	if !errors.Is(err, mapPgError(err)) && err != nil {
-		if mapped := mapPgError(err); mapped != err {
-			return model.Mentor{}, mapped
-		}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return model.Mentor{}, mapPgError(err)
 	}
 
 	var currentVersion, enrolledCount int
@@ -228,50 +225,31 @@ func (r *MentorRepository) UpdateProfile(
 	categoryID *int,
 	isActive *bool,
 ) error {
-	sets := []string{"updated_at = now()"}
-	args := make([]any, 0, 4)
-	idx := 1
-
-	if bio != nil {
-		sets = append(sets, fmt.Sprintf("bio = $%d", idx))
-		args = append(args, *bio)
-		idx++
-	}
-	if categoryID != nil {
-		sets = append(sets, fmt.Sprintf("category_id = $%d", idx))
-		args = append(args, *categoryID)
-		idx++
-	}
-	if isActive != nil {
-		sets = append(sets, fmt.Sprintf("is_active = $%d", idx))
-		args = append(args, *isActive)
-		idx++
-	}
-
-	if len(sets) == 1 {
-		const q = `UPDATE mentors SET updated_at = now() WHERE id = $1`
-		ct, err := r.db.Exec(ctx, q, id)
-		if err != nil {
-			return mapPgError(err)
-		}
-		if ct.RowsAffected() == 0 {
-			return ErrNotFound
-		}
-		return nil
-	}
-
-	args = append(args, id)
-	q := fmt.Sprintf("UPDATE mentors SET %s WHERE id = $%d",
-		strings.Join(sets, ", "), idx)
-
-	ct, err := r.db.Exec(ctx, q, args...)
+	const q = `
+		UPDATE mentors
+		SET bio = COALESCE($2, bio),
+		    category_id = COALESCE($3, category_id),
+		    is_active = COALESCE($4, is_active),
+		    updated_at = now()
+		WHERE id = $1 AND ($3::int IS NULL OR enrolled_count = 0)`
+	result, err := r.db.Exec(ctx, q, id, bio, categoryID, isActive)
 	if err != nil {
 		return mapPgError(err)
 	}
-	if ct.RowsAffected() == 0 {
-		return ErrNotFound
+	if result.RowsAffected() != 0 {
+		return nil
 	}
-	return nil
+
+	if categoryID != nil {
+		var exists bool
+		if err := r.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM mentors WHERE id = $1)", id).Scan(&exists); err != nil {
+			return mapPgError(err)
+		}
+		if exists {
+			return ErrMentorHasMentees
+		}
+	}
+	return ErrNotFound
 }
 
 func (r *MentorRepository) Delete(ctx context.Context, id int) error {
@@ -286,25 +264,23 @@ func (r *MentorRepository) Delete(ctx context.Context, id int) error {
 	return nil
 }
 
-func (r *MentorRepository) ListAll(ctx context.Context, categoryID *int) ([]model.Mentor, error) {
-	const base = `
+func (r *MentorRepository) ListAll(ctx context.Context, categoryID *int, sortByName bool, cursorTime *time.Time, cursorName *string, cursorID int, limit int) ([]model.Mentor, error) {
+	const q = `
 		SELECT m.id, m.user_id, u.name, u.email, m.category_id, m.bio,
 		       m.quota, m.enrolled_count, m.version, m.is_active,
 		       m.created_at, m.updated_at
 		FROM mentors m
-		JOIN users u ON u.id = m.user_id`
-
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if categoryID != nil {
-		q := base + ` WHERE m.category_id = $1 ORDER BY m.created_at DESC, m.id DESC`
-		rows, err = r.db.Query(ctx, q, *categoryID)
-	} else {
-		q := base + ` ORDER BY m.created_at DESC, m.id DESC`
-		rows, err = r.db.Query(ctx, q)
-	}
+		JOIN users u ON u.id = m.user_id
+		WHERE ($1::int IS NULL OR m.category_id = $1)
+		  AND CASE WHEN $2::boolean
+		           THEN ($3::text IS NULL OR (u.name, m.id) > ($3, $5::int))
+		           ELSE ($4::timestamptz IS NULL OR (m.created_at, m.id) < ($4, $5::int))
+		      END
+		ORDER BY CASE WHEN $2 THEN u.name END ASC,
+		         CASE WHEN $2 THEN m.id END ASC,
+		         m.created_at DESC, m.id DESC
+		LIMIT $6`
+	rows, err := r.db.Query(ctx, q, categoryID, sortByName, cursorName, cursorTime, cursorID, limit)
 	if err != nil {
 		return nil, mapPgError(err)
 	}

@@ -1,9 +1,13 @@
 package service
 
 import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5"
@@ -13,12 +17,17 @@ import (
 	"mentora/helper"
 )
 
+type adminMentorTransactor interface {
+	WithTx(context.Context, func(pgx.Tx) error) error
+}
+
 // AdminMentorService — Push 5 (MD §4 row 17–20).
 // Endpoints:
-//   POST   /admin/mentors         → CreateHandler  (201 | 404 CATEGORY_NOT_FOUND | 409 EMAIL_TAKEN | 422)
-//   GET    /admin/mentors         → ListHandler    (200; termasuk is_active=false; filter ?category_id=)
-//   PATCH  /admin/mentors/:id     → UpdateHandler  (200 | 404 MENTOR_NOT_FOUND | 404 CATEGORY_NOT_FOUND | 409 MENTOR_HAS_MENTEES)
-//   DELETE /admin/mentors/:id     → DeleteHandler  (204 | 404 MENTOR_NOT_FOUND | 409 MENTOR_HAS_ENROLLMENTS)
+//
+//	POST   /admin/mentors         → CreateHandler  (201 | 404 CATEGORY_NOT_FOUND | 409 EMAIL_TAKEN | 422)
+//	GET    /admin/mentors         → ListHandler    (200; termasuk is_active=false; filter ?category_id=)
+//	PATCH  /admin/mentors/:id     → UpdateHandler  (200 | 404 MENTOR_NOT_FOUND | 404 CATEGORY_NOT_FOUND | 409 MENTOR_HAS_MENTEES)
+//	DELETE /admin/mentors/:id     → DeleteHandler  (204 | 404 MENTOR_NOT_FOUND | 409 MENTOR_HAS_ENROLLMENTS)
 //
 // Catatan paten:
 //   - Create dilakukan dalam SATU transaksi (MD §3.2 poin 3): insert users
@@ -31,14 +40,14 @@ import (
 //     MENTOR_HAS_ENROLLMENTS); mentor tanpa pendaftaran dihapus bersama
 //     akun users dalam satu transaksi.
 type AdminMentorService struct {
-	tx         *repository.TxManager
+	tx         adminMentorTransactor
 	users      *repository.UserRepository
 	categories *repository.CategoryRepository
 	mentors    *repository.MentorRepository
 }
 
 func NewAdminMentorService(
-	tx *repository.TxManager,
+	tx adminMentorTransactor,
 	users *repository.UserRepository,
 	categories *repository.CategoryRepository,
 	mentors *repository.MentorRepository,
@@ -120,8 +129,7 @@ func (s *AdminMentorService) CreateHandler(c *fiber.Ctx) error {
 // ListHandler → GET /admin/mentors
 //
 // Termasuk is_active=false (MD §4 row 18). Filter opsional ?category_id=INT.
-// Paginasi cursor akan ditambahkan di push berikutnya; Push 5 cukup list
-// sederhana + filter (check.md Push 5 tidak mewajibkan cursor).
+// Paginasi cursor berlaku pada urutan created_at dan name.
 func (s *AdminMentorService) ListHandler(c *fiber.Ctx) error {
 	var catPtr *int
 	if raw := strings.TrimSpace(c.Query("category_id")); raw != "" {
@@ -134,16 +142,59 @@ func (s *AdminMentorService) ListHandler(c *fiber.Ctx) error {
 		catPtr = &id
 	}
 
-	mentors, err := s.mentors.ListAll(c.UserContext(), catPtr)
+	limit, err := helper.ParseLimit(c.Query("limit"))
+	if err != nil {
+		return helper.NewValidationError(map[string]string{"limit": err.Error()})
+	}
+	sort := c.Query("sort", "created_at")
+	allowedSort := map[string]bool{"created_at": true, "name": true}
+	if !allowedSort[sort] {
+		return helper.NewValidationError(map[string]string{"sort": "harus created_at atau name"})
+	}
+	type namePageCursor struct {
+		Name string `json:"name"`
+		ID   int    `json:"id"`
+	}
+	var cursorTime *time.Time
+	var cursorName *string
+	var cursorID int
+	if raw := c.Query("cursor"); raw != "" {
+		if sort == "name" {
+			decoded, err := base64.RawURLEncoding.DecodeString(raw)
+			var anchor namePageCursor
+			if err != nil || json.Unmarshal(decoded, &anchor) != nil || anchor.Name == "" || anchor.ID <= 0 {
+				return helper.BadRequest("INVALID_JSON", "cursor tidak valid")
+			}
+			cursorName, cursorID = &anchor.Name, anchor.ID
+		} else {
+			at, id, err := helper.DecodeCursor(raw)
+			if err != nil {
+				return helper.BadRequest("INVALID_JSON", "cursor tidak valid")
+			}
+			cursorTime, cursorID = &at, id
+		}
+	}
+	mentors, err := s.mentors.ListAll(c.UserContext(), catPtr, sort == "name", cursorTime, cursorName, cursorID, limit+1)
 	if err != nil {
 		return err
 	}
-
+	meta := model.CursorMeta{Limit: limit, HasMore: len(mentors) > limit}
+	if meta.HasMore {
+		mentors = mentors[:limit]
+		last := mentors[len(mentors)-1]
+		next := helper.EncodeCursor(last.CreatedAt, last.ID)
+		if sort == "name" {
+			// Both fields are primitive values, so JSON marshaling cannot fail.
+			encoded, _ := json.Marshal(namePageCursor{Name: last.Name, ID: last.ID})
+			next = base64.RawURLEncoding.EncodeToString(encoded)
+		}
+		meta.NextCursor = &next
+	}
 	items := make([]fiber.Map, 0, len(mentors))
 	for i := range mentors {
 		items = append(items, adminMentorView(&mentors[i]))
 	}
-	return helper.Success(c, fiber.StatusOK, "", fiber.Map{"items": items})
+	return c.JSON(model.SuccessResponse{Success: true, Data: fiber.Map{"items": items}, Meta: meta})
 }
 
 // UpdateHandler → PATCH /admin/mentors/:id
@@ -224,6 +275,9 @@ func (s *AdminMentorService) UpdateHandler(c *fiber.Ctx) error {
 		// UPDATE tanpa perubahan kolom bermakna.
 		if bioPtr != nil || categoryToUpdate != nil || req.IsActive != nil {
 			if err := mRepo.UpdateProfile(ctx, id, bioPtr, categoryToUpdate, req.IsActive); err != nil {
+				if errors.Is(err, repository.ErrMentorHasMentees) {
+					return helper.Conflict("MENTOR_HAS_MENTEES", "kategori mentor tidak dapat diubah karena sudah memiliki peserta")
+				}
 				if errors.Is(err, repository.ErrNotFound) {
 					return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
 				}
@@ -282,6 +336,9 @@ func (s *AdminMentorService) DeleteHandler(c *fiber.Ctx) error {
 		}
 
 		if err := mRepo.Delete(ctx, id); err != nil {
+			if errors.Is(err, repository.ErrInUse) {
+				return helper.Conflict("MENTOR_HAS_ENROLLMENTS", "mentor tidak dapat dihapus karena sudah memiliki pendaftaran")
+			}
 			if errors.Is(err, repository.ErrNotFound) {
 				return helper.NewError(fiber.StatusNotFound, "MENTOR_NOT_FOUND", "mentor tidak ditemukan")
 			}

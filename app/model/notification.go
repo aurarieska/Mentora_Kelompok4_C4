@@ -6,23 +6,25 @@ import (
 )
 
 const (
-	EventEnrollmentConfirmed  = "enrollment.confirmed"
+	EventEnrollmentCreated    = "enrollment.created"
 	EventEnrollmentRedirected = "enrollment.redirected"
-	EventMenteeAssigned       = "mentor.mentee_assigned"
 )
 
 type OutboxEvent struct {
-	ID            int64           `json:"id"`
-	EventType     string          `json:"event_type"`
-	AggregateType string          `json:"aggregate_type"`
-	AggregateID   int             `json:"aggregate_id"`
-	Payload       json.RawMessage `json:"payload"`
-	Status        string          `json:"status"`
-	Attempts      int             `json:"attempts"`
-	LastError     *string         `json:"last_error,omitempty"`
-	AvailableAt   time.Time       `json:"available_at"`
-	PublishedAt   *time.Time      `json:"published_at,omitempty"`
-	CreatedAt     time.Time       `json:"created_at"`
+	ID          int64           `json:"id"`
+	EventType   string          `json:"event_type"`
+	Payload     json.RawMessage `json:"payload"`
+	PublishedAt *time.Time      `json:"published_at,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+}
+
+type EnrollmentEvent = EnrollmentEventPayload
+
+type NotificationJob struct {
+	OutboxID  int64           `json:"outbox_id"`
+	UserID    int             `json:"user_id"`
+	EventType string          `json:"event_type"`
+	Event     EnrollmentEvent `json:"event"`
 }
 
 type EnrollmentEventPayload struct {
@@ -42,13 +44,12 @@ type EnrollmentEventPayload struct {
 }
 
 type Notification struct {
-	ID             int64      `json:"id"`
-	UserID         int        `json:"user_id"`
-	EnrollmentID   int        `json:"enrollment_id"`
-	EventType      string     `json:"event_type"`
-	Title          string     `json:"title"`
-	Body           string     `json:"body"`
-	IdempotencyKey string     `json:"-"`
-	ReadAt         *time.Time `json:"read_at"`
-	CreatedAt      time.Time  `json:"created_at"`
+	ID           int64      `json:"id"`
+	UserID       int        `json:"user_id"`
+	EnrollmentID int        `json:"enrollment_id"`
+	EventType    string     `json:"event_type"`
+	Title        string     `json:"title"`
+	Body         string     `json:"body"`
+	ReadAt       *time.Time `json:"read_at"`
+	CreatedAt    time.Time  `json:"created_at"`
 }

@@ -11,11 +11,15 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
+
+	"github.com/redis/go-redis/v9"
 
 	"mentora/app/repository"
 	"mentora/app/service"
 	"mentora/config"
 	"mentora/database"
+	_ "mentora/docs"
 	"mentora/helper"
 	"mentora/route"
 )
@@ -26,6 +30,13 @@ const (
 	shutdownTimeout    = 10 * time.Second
 )
 
+// @title       Mentora API
+// @version     1.0
+// @description API pemilihan mentor lomba berbasis kuota dengan pengalihan otomatis.
+// @BasePath    /api/v1
+// @securityDefinitions.apikey BearerAuth
+// @in          header
+// @name        Authorization
 func main() {
 	if err := config.LoadEnv(); err != nil {
 		fmt.Fprintln(os.Stderr, "load env failed:", err)
@@ -51,7 +62,7 @@ func run(logger *slog.Logger, role string) error {
 	}
 
 	jwtSecret := config.GetEnv("JWT_SECRET", "")
-	if len(jwtSecret) < minJWTSecretLength {
+	if !utf8.ValidString(jwtSecret) || utf8.RuneCountInString(jwtSecret) < minJWTSecretLength {
 		return errors.New("JWT_SECRET must be at least 32 characters")
 	}
 	jwtIssuer := config.GetEnv("JWT_ISSUER", "mentora")
@@ -84,11 +95,19 @@ func run(logger *slog.Logger, role string) error {
 	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	defer cancelWorker()
 	workerDone := make(chan error, 1)
 	runWorkers := role == "worker" || role == "all"
+	queueConfig := config.LoadQueueConfig()
+	if err := queueConfig.Validate(int(pool.Config().MaxConns)); err != nil {
+		return err
+	}
 	if runWorkers {
+		defer func() { cancelWorker(); <-workerDone }()
 		go func() {
-			workerDone <- runWorker(stopCtx, logger, txManager, outboxRepo, notifRepo)
+			defer close(workerDone)
+			workerDone <- runWorker(workerCtx, logger, queueConfig, txManager, outboxRepo, notifRepo, userRepo)
 		}()
 	}
 
@@ -97,6 +116,15 @@ func run(logger *slog.Logger, role string) error {
 	var app = config.NewApp(logger, config.GetEnv("ALLOWED_ORIGINS", "http://localhost:5173"))
 
 	if runAPI {
+		redisClient := redis.NewClient(&redis.Options{
+			Addr:                  queueConfig.Redis.Addr,
+			Password:              queueConfig.Redis.Password,
+			DB:                    queueConfig.Redis.DB,
+			MaxRetries:            -1,
+			ContextTimeoutEnabled: true,
+		})
+		defer redisClient.Close()
+
 		// --- RBAC: load PermissionSet sekali saat startup, fail closed (MD §2) ---
 		permsMap, err := roleRepo.LoadPermissions(startCtx)
 		if err != nil {
@@ -131,7 +159,9 @@ func run(logger *slog.Logger, role string) error {
 			enrollmentSvc,
 			notificationSvc,
 			permSet,
-			route.NewHealthHandler(pool.Ping, logger),
+			route.NewHealthHandler(pool.Ping, logger, func(ctx context.Context) error {
+				return redisClient.Ping(ctx).Err()
+			}),
 			jwtSecret,
 			jwtIssuer,
 		)
@@ -160,6 +190,7 @@ func run(logger *slog.Logger, role string) error {
 			}
 		}
 		if runWorkers {
+			cancelWorker()
 			if err := <-workerDone; err != nil {
 				return fmt.Errorf("worker stop: %w", err)
 			}

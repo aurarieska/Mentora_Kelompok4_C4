@@ -1,45 +1,21 @@
 package route
 
 import (
-	"context"
 	"log/slog"
-	"time"
+	"os"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
-
-	"mentora/app/model"
+	"github.com/gofiber/swagger"
 	"mentora/app/service"
-	"mentora/helper"
 	"mentora/middleware"
 )
 
-type Pinger func(ctx context.Context) error
+type Pinger = service.Pinger
 
-// NewHealthHandler memeriksa koneksi PostgreSQL.
-func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
-	return func(c *fiber.Ctx) error {
-		ctx, cancel := context.WithTimeout(c.UserContext(), 2*time.Second)
-		defer cancel()
-
-		if err := pingDB(ctx); err != nil {
-			logger.Error("health check db failed", "err", err)
-			reqID := helper.GetRequestID(c)
-			if reqID == "" {
-				reqID = c.GetRespHeader(fiber.HeaderXRequestID)
-			}
-			return c.Status(fiber.StatusServiceUnavailable).JSON(model.ErrorResponse{
-				Success:   false,
-				Code:      "DB_DOWN",
-				Message:   "database tidak dapat dihubungi",
-				RequestID: reqID,
-			})
-		}
-
-		return c.Status(fiber.StatusOK).JSON(model.SuccessResponse{
-			Success: true,
-			Data:    fiber.Map{"db": "ok"},
-		})
-	}
+// NewHealthHandler mempertahankan konstruktor handler untuk pemanggil route.
+func NewHealthHandler(pingDB Pinger, logger *slog.Logger, redisPingers ...Pinger) fiber.Handler {
+	return service.NewHealthHandler(pingDB, logger, redisPingers...)
 }
 
 // Register mendaftarkan seluruh rute API v1 (Push 1–8).
@@ -53,10 +29,13 @@ func Register(
 	mentorMenteesSvc *service.MentorMenteesService,
 	enrollmentSvc *service.EnrollmentService,
 	notificationSvc *service.NotificationService,
-	perms *helper.PermissionSet,
+	perms *middleware.PermissionSet,
 	healthHandler fiber.Handler,
 	jwtSecret, jwtIssuer string,
 ) {
+	if strings.EqualFold(os.Getenv("SWAGGER_ENABLED"), "true") {
+		app.Get("/swagger/*", swagger.HandlerDefault)
+	}
 	api := app.Group("/api/v1")
 	api.Get("/health", healthHandler)
 
@@ -92,9 +71,9 @@ func Register(
 		// PATEN (MD §4): /mentors/me WAJIB didaftarkan SEBELUM /mentors/:id.
 		mentors := api.Group("/mentors", requireAuth)
 		if mentorSvc != nil {
-			mentors.Get("/me", mentorSvc.MeHandler)
-			mentors.Get("/:id", mentorSvc.DetailHandler)
-			mentors.Patch("/:id/quota", mentorSvc.UpdateQuotaHandler)
+			mentors.Get("/me", middleware.RequireMentorProfilePermission(perms), mentorSvc.MeHandler)
+			mentors.Get("/:id", middleware.RequirePermission(perms, "mentor:read"), mentorSvc.DetailHandler)
+			mentors.Patch("/:id/quota", middleware.RequirePermission(perms, "quota:update-own"), mentorSvc.UpdateQuotaHandler)
 		}
 		if mentorMenteesSvc != nil && perms != nil {
 			requireReadMentees := middleware.RequirePermission(perms, "enrollment:read-mentees")

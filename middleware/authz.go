@@ -15,6 +15,19 @@ import (
 //
 // Dipasang SETELAH RequireAuth sehingga c.Locals sudah berisi user_id
 // dan user_role.
+type PermissionSet = helper.PermissionSet
+
+// RequireMentorProfilePermission mempertahankan 404 untuk non-mentor sesuai Push 4.
+func RequireMentorProfilePermission(set *helper.PermissionSet) fiber.Handler {
+	require := RequirePermission(set, "quota:update-own")
+	return func(c *fiber.Ctx) error {
+		if helper.GetUserRole(c) != "mentor" {
+			return c.Next()
+		}
+		return require(c)
+	}
+}
+
 func RequirePermission(set *helper.PermissionSet, permission string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		role := helper.GetUserRole(c)

@@ -1,36 +1,35 @@
 package config
 
-import "time"
+import (
+	"fmt"
+	"time"
+
+	"github.com/hibiken/asynq"
+)
 
 type QueueConfig struct {
+	Redis        asynq.RedisClientOpt
+	Concurrency  int
 	PollInterval time.Duration
 	BatchSize    int
-	MaxAttempts  int
-	BaseBackoff  time.Duration
 }
 
 func LoadQueueConfig() QueueConfig {
-	pollMs := GetEnvInt("OUTBOX_POLL_INTERVAL_MS", 500)
-	if pollMs < 50 {
-		pollMs = 50
-	}
-	batch := GetEnvInt("OUTBOX_BATCH_SIZE", 20)
-	if batch <= 0 {
-		batch = 20
-	}
-	maxAttempts := GetEnvInt("OUTBOX_MAX_ATTEMPTS", 5)
-	if maxAttempts <= 0 {
-		maxAttempts = 5
-	}
-	backoffMs := GetEnvInt("OUTBOX_BASE_BACKOFF_MS", 1000)
-	if backoffMs < 100 {
-		backoffMs = 100
-	}
-
 	return QueueConfig{
-		PollInterval: time.Duration(pollMs) * time.Millisecond,
-		BatchSize:    batch,
-		MaxAttempts:  maxAttempts,
-		BaseBackoff:  time.Duration(backoffMs) * time.Millisecond,
+		Redis: asynq.RedisClientOpt{
+			Addr:     GetEnv("REDIS_ADDR", "localhost:6379"),
+			Password: GetEnv("REDIS_PASSWORD", ""),
+			DB:       GetEnvInt("REDIS_DB", 0),
+		},
+		Concurrency:  GetEnvInt("WORKER_CONCURRENCY", 5),
+		PollInterval: time.Duration(max(1, GetEnvInt("RELAY_INTERVAL_MS", 1000))) * time.Millisecond,
+		BatchSize:    max(1, GetEnvInt("RELAY_BATCH", 100)),
 	}
+}
+
+func (c QueueConfig) Validate(maxConns int) error {
+	if c.Concurrency < 1 || c.Concurrency >= maxConns {
+		return fmt.Errorf("WORKER_CONCURRENCY must be positive and less than DB_MAX_CONNS")
+	}
+	return nil
 }

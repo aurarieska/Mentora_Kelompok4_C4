@@ -21,32 +21,35 @@ func (r *NotificationRepository) WithTx(tx pgx.Tx) *NotificationRepository {
 	return &NotificationRepository{db: tx}
 }
 
-// CreateIdempotent menyisipkan notifikasi bila idempotency_key belum ada.
-// Mengembalikan true bila baris baru disisipkan, false bila sudah pernah diproses.
-func (r *NotificationRepository) CreateIdempotent(ctx context.Context, n *model.Notification) (bool, error) {
+// Claim menyisipkan notifikasi untuk satu penerima per event outbox.
+func (r *NotificationRepository) Claim(ctx context.Context, outboxID int64, userID int, subject, body string) (int64, error) {
 	const q = `
-		INSERT INTO notifications (user_id, enrollment_id, event_type, title, body, idempotency_key)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (idempotency_key) DO NOTHING
-		RETURNING id, created_at`
+		INSERT INTO notifications (outbox_id, user_id, channel, subject, body)
+		VALUES ($1, $2, 'email', $3, $4)
+		ON CONFLICT (outbox_id, user_id) DO NOTHING
+		RETURNING id`
 
+	var id int64
 	err := r.db.QueryRow(
 		ctx,
 		q,
-		n.UserID,
-		n.EnrollmentID,
-		n.EventType,
-		n.Title,
-		n.Body,
-		n.IdempotencyKey,
-	).Scan(&n.ID, &n.CreatedAt)
+		outboxID, userID, subject, body,
+	).Scan(&id)
 	if err != nil {
 		if err == pgx.ErrNoRows {
-			return false, nil
+			return 0, nil
 		}
-		return false, mapPgError(err)
+		return 0, mapPgError(err)
 	}
-	return true, nil
+	return id, nil
+}
+
+func (r *NotificationRepository) UpdateSent(ctx context.Context, id int64) error {
+	_, err := r.db.Exec(ctx, `UPDATE notifications SET sent_at = now() WHERE id = $1`, id)
+	if err != nil {
+		return mapPgError(err)
+	}
+	return nil
 }
 
 func (r *NotificationRepository) ListByUser(
@@ -57,11 +60,18 @@ func (r *NotificationRepository) ListByUser(
 	limit int,
 ) ([]model.Notification, error) {
 	const q = `
-		SELECT id, user_id, enrollment_id, event_type, title, body, read_at, created_at
-		FROM notifications
-		WHERE user_id = $1
-		  AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
-		ORDER BY created_at DESC, id DESC
+		SELECT n.id, n.user_id,
+         CASE WHEN jsonb_typeof(o.payload->'enrollment_id') = 'number'
+                   AND (o.payload->>'enrollment_id') ~ '^[0-9]{1,10}$'
+              THEN (o.payload->>'enrollment_id')::bigint ELSE 0 END,
+         CASE WHEN u.role = 'mentor' THEN 'mentor.mentee_assigned' ELSE o.event_type END,
+         n.subject, n.body, n.created_at
+  FROM notifications n
+  JOIN outbox o ON o.id = n.outbox_id
+  JOIN users u ON u.id = n.user_id
+  WHERE n.user_id = $1
+    AND ($2::timestamptz IS NULL OR (n.created_at, n.id) < ($2, $3))
+  ORDER BY n.created_at DESC, n.id DESC
 		LIMIT $4`
 
 	rows, err := r.db.Query(ctx, q, userID, cursorTime, cursorID, limit)
@@ -80,7 +90,6 @@ func (r *NotificationRepository) ListByUser(
 			&n.EventType,
 			&n.Title,
 			&n.Body,
-			&n.ReadAt,
 			&n.CreatedAt,
 		); err != nil {
 			return nil, err

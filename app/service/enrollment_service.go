@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -60,15 +61,16 @@ func (s *EnrollmentService) Enroll(
 		}
 
 		// 1. Lock baris user peserta untuk menskalakan request ganda dari peserta yang sama.
-		participantUser, err := txUserRepo.LockForUpdate(ctx, participantID)
+		_, err := txUserRepo.LockForUpdate(ctx, participantID)
 		if err != nil {
 			if errors.Is(err, repository.ErrNotFound) {
 				return helper.Unauthorized("UNAUTHORIZED", "pengguna tidak ditemukan")
 			}
-			return helper.InternalError("gagal mengunci data peserta")
+			return fmt.Errorf("%w: %w", helper.InternalError("gagal mengunci data peserta"), err)
 		}
-		if fullUser, err := txUserRepo.FindByID(ctx, participantID); err == nil {
-			participantUser = fullUser
+		participantUser, err := txUserRepo.FindByID(ctx, participantID)
+		if err != nil {
+			return fmt.Errorf("%w: %w", helper.InternalError("gagal membaca data peserta"), err)
 		}
 
 		// 2. Cek kategori ada.
@@ -77,13 +79,13 @@ func (s *EnrollmentService) Enroll(
 			if errors.Is(err, repository.ErrNotFound) {
 				return helper.NotFound("CATEGORY_NOT_FOUND", "kategori tidak ditemukan")
 			}
-			return helper.InternalError("gagal memeriksa kategori")
+			return fmt.Errorf("%w: %w", helper.InternalError("gagal memeriksa kategori"), err)
 		}
 
 		// 3. Cek peserta sudah terdaftar di kategori ini.
 		exists, err := txEnrollRepo.ExistsInCategory(ctx, participantID, req.CategoryID)
 		if err != nil {
-			return helper.InternalError("gagal memeriksa pendaftaran kategori")
+			return fmt.Errorf("%w: %w", helper.InternalError("gagal memeriksa pendaftaran kategori"), err)
 		}
 		if exists {
 			return helper.Conflict("ALREADY_ENROLLED_IN_CATEGORY", "peserta sudah terdaftar pada kategori ini")
@@ -92,7 +94,7 @@ func (s *EnrollmentService) Enroll(
 		// 4. Ambil kandidat mentor aktif di kategori (tanpa lock, snapshot).
 		candidates, err := txMentorRepo.ListCandidates(ctx, req.CategoryID)
 		if err != nil {
-			return helper.InternalError("gagal memuat daftar mentor kategori")
+			return fmt.Errorf("%w: %w", helper.InternalError("gagal memuat daftar mentor kategori"), err)
 		}
 
 		// 5. Jika kategori belum punya mentor aktif -> NO_MENTOR_AVAILABLE.
@@ -121,7 +123,7 @@ func (s *EnrollmentService) Enroll(
 		for i := range order {
 			ok, err := txMentorRepo.TryIncrement(ctx, order[i].ID)
 			if err != nil {
-				return helper.InternalError("gagal memperbarui kuota mentor")
+				return fmt.Errorf("%w: %w", helper.InternalError("gagal memperbarui kuota mentor"), err)
 			}
 			if ok {
 				m := order[i]
@@ -146,11 +148,11 @@ func (s *EnrollmentService) Enroll(
 			if errors.Is(err, repository.ErrDuplicate) {
 				return helper.Conflict("ALREADY_ENROLLED_IN_CATEGORY", "peserta sudah terdaftar pada kategori ini")
 			}
-			return helper.InternalError("gagal menyimpan pendaftaran mentor")
+			return fmt.Errorf("%w: %w", helper.InternalError("gagal menyimpan pendaftaran mentor"), err)
 		}
 
 		if txOutboxRepo != nil {
-			eventType := model.EventEnrollmentConfirmed
+			eventType := model.EventEnrollmentCreated
 			if enrollment.Redirected {
 				eventType = model.EventEnrollmentRedirected
 			}
@@ -169,8 +171,8 @@ func (s *EnrollmentService) Enroll(
 				RequestedMentorName: chosen.Name,
 				Redirected:          enrollment.Redirected,
 			}
-			if err := txOutboxRepo.Insert(ctx, eventType, "enrollment", enrollment.ID, payload); err != nil {
-				return helper.InternalError("gagal mencatat event outbox")
+			if err := txOutboxRepo.Insert(ctx, eventType, payload); err != nil {
+				return fmt.Errorf("%w: %w", helper.InternalError("gagal mencatat event outbox"), err)
 			}
 		}
 

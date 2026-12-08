@@ -26,6 +26,9 @@ func (s *NotificationService) Mine(
 	cursorRaw string,
 	limitRaw string,
 ) ([]model.Notification, model.CursorMeta, error) {
+	if limitRaw == "" {
+		limitRaw = "20"
+	}
 	limit, err := helper.ParseLimit(limitRaw)
 	if err != nil {
 		return nil, model.CursorMeta{}, helper.NewValidationError(map[string]string{
@@ -46,6 +49,7 @@ func (s *NotificationService) Mine(
 		cursorID = &id
 	}
 
+	limit = min(limit, 20)
 	rows, err := s.notifRepo.ListByUser(ctx, userID, cursorTime, cursorID, limit+1)
 	if err != nil {
 		return nil, model.CursorMeta{}, helper.InternalError("gagal memuat notifikasi")

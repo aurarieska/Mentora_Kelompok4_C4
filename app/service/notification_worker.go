@@ -2,49 +2,70 @@ package service
 
 import (
 	"context"
-	"log/slog"
-	"time"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/hibiken/asynq"
+	"github.com/jackc/pgx/v5"
+
+	"mentora/app/model"
+	"mentora/app/repository"
+	"mentora/helper"
 )
 
+const notificationTaskType = "notification:send"
+
 type NotificationWorker struct {
-	relay    *OutboxRelay
-	logger   *slog.Logger
-	interval time.Duration
+	txManager     *repository.TxManager
+	notifications *repository.NotificationRepository
+	users         *repository.UserRepository
+	mailer        helper.Mailer
 }
 
-func NewNotificationWorker(relay *OutboxRelay, logger *slog.Logger, interval time.Duration) *NotificationWorker {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	if interval <= 0 {
-		interval = 500 * time.Millisecond
-	}
-	return &NotificationWorker{
-		relay:    relay,
-		logger:   logger,
-		interval: interval,
-	}
+func NewNotificationWorker(txManager *repository.TxManager, notifications *repository.NotificationRepository, users *repository.UserRepository, mailer helper.Mailer) *NotificationWorker {
+	return &NotificationWorker{txManager: txManager, notifications: notifications, users: users, mailer: mailer}
 }
 
-func (w *NotificationWorker) Run(ctx context.Context) error {
-	w.logger.Info("notification worker started", "poll_interval", w.interval.String())
-	ticker := time.NewTicker(w.interval)
-	defer ticker.Stop()
+func (w *NotificationWorker) Register(mux *asynq.ServeMux) {
+	mux.HandleFunc(notificationTaskType, w.HandleSend)
+}
 
-	// Proses batch awal saat mulai.
-	if _, err := w.relay.ProcessBatch(ctx); err != nil && ctx.Err() == nil {
-		w.logger.Error("initial outbox batch failed", "err", err)
+func (w *NotificationWorker) HandleSend(ctx context.Context, task *asynq.Task) error {
+	var job model.NotificationJob
+	if err := json.Unmarshal(task.Payload(), &job); err != nil {
+		return fmt.Errorf("decode notification: %v: %w", err, asynq.SkipRetry)
 	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			w.logger.Info("notification worker stopping")
-			return nil
-		case <-ticker.C:
-			if _, err := w.relay.ProcessBatch(ctx); err != nil && ctx.Err() == nil {
-				w.logger.Error("outbox batch failed", "err", err)
-			}
+	if job.OutboxID <= 0 || job.UserID <= 0 || (job.UserID != job.Event.ParticipantID && job.UserID != job.Event.MentorUserID) {
+		return fmt.Errorf("invalid notification recipient: %w", asynq.SkipRetry)
+	}
+	recipient, err := w.users.FindByID(ctx, job.UserID)
+	if errors.Is(err, repository.ErrNotFound) {
+		return fmt.Errorf("notification recipient missing: %w", asynq.SkipRetry)
+	}
+	if err != nil {
+		return err
+	}
+	role := "peserta"
+	if job.UserID == job.Event.MentorUserID {
+		role = "mentor"
+	}
+	subject, body, err := BuildMessage(job.EventType, role, job.Event)
+	if err != nil {
+		return fmt.Errorf("build notification: %w: %w", err, asynq.SkipRetry)
+	}
+	return w.txManager.WithTxOnce(ctx, func(tx pgx.Tx) error {
+		notifications := w.notifications.WithTx(tx)
+		id, err := notifications.Claim(ctx, job.OutboxID, job.UserID, subject, body)
+		if err != nil || id == 0 {
+			return err
 		}
-	}
+		if err := w.mailer.Send(ctx, recipient.Email, subject, body); err != nil {
+			if errors.Is(err, helper.ErrPermanentDelivery) {
+				return fmt.Errorf("deliver notification: %w: %w", err, asynq.SkipRetry)
+			}
+			return err
+		}
+		return notifications.UpdateSent(ctx, id)
+	})
 }

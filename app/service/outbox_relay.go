@@ -3,92 +3,66 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
+	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
 
 	"mentora/app/model"
 	"mentora/app/repository"
-	"mentora/helper"
 )
+
+type notificationQueue interface {
+	EnqueueContext(context.Context, *asynq.Task, ...asynq.Option) (*asynq.TaskInfo, error)
+}
 
 type OutboxRelay struct {
 	txManager  *repository.TxManager
 	outboxRepo *repository.OutboxRepository
-	notifRepo  *repository.NotificationRepository
-	mailer     helper.Mailer
+	queue      notificationQueue
 	logger     *slog.Logger
 	batchSize  int
-	maxAttempt int
-	backoff    time.Duration
 }
 
-func NewOutboxRelay(
-	txManager *repository.TxManager,
-	outboxRepo *repository.OutboxRepository,
-	notifRepo *repository.NotificationRepository,
-	mailer helper.Mailer,
-	logger *slog.Logger,
-	batchSize int,
-	maxAttempts int,
-	baseBackoff time.Duration,
-) *OutboxRelay {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	if mailer == nil {
-		mailer = helper.NewLogMailer(logger)
-	}
-	if batchSize <= 0 {
-		batchSize = 20
-	}
-	if maxAttempts <= 0 {
-		maxAttempts = 5
-	}
-	if baseBackoff <= 0 {
-		baseBackoff = time.Second
-	}
-	return &OutboxRelay{
-		txManager:  txManager,
-		outboxRepo: outboxRepo,
-		notifRepo:  notifRepo,
-		mailer:     mailer,
-		logger:     logger,
-		batchSize:  batchSize,
-		maxAttempt: maxAttempts,
-		backoff:    baseBackoff,
+func NewOutboxRelay(txManager *repository.TxManager, outboxRepo *repository.OutboxRepository, queue notificationQueue, logger *slog.Logger, batchSize int) *OutboxRelay {
+	return &OutboxRelay{txManager: txManager, outboxRepo: outboxRepo, queue: queue, logger: logger, batchSize: batchSize}
+}
+
+func (r *OutboxRelay) Run(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if _, err := r.ProcessBatch(ctx); err != nil && ctx.Err() == nil {
+			r.logger.Error("outbox batch failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
 func (r *OutboxRelay) ProcessBatch(ctx context.Context) (int, error) {
-	var processed int
-
-	err := r.txManager.WithTx(ctx, func(tx pgx.Tx) error {
-		txOutbox := r.outboxRepo.WithTx(tx)
-		txNotif := r.notifRepo.WithTx(tx)
-
-		events, err := txOutbox.FetchPendingBatch(ctx, r.batchSize)
+	processed := 0
+	err := r.txManager.WithTxOnce(ctx, func(tx pgx.Tx) error {
+		outbox := r.outboxRepo.WithTx(tx)
+		events, err := outbox.FetchPendingBatch(ctx, r.batchSize)
 		if err != nil {
 			return err
 		}
-
-		for _, ev := range events {
-			if err := r.handleEvent(ctx, txOutbox, txNotif, ev); err != nil {
-				delay := r.backoff * time.Duration(1<<min(ev.Attempts, 5))
-				nextAt := time.Now().UTC().Add(delay)
-				_ = txOutbox.MarkRetry(ctx, ev.ID, err.Error(), nextAt, r.maxAttempt)
-				r.logger.Warn("outbox event retry scheduled",
-					"outbox_id", ev.ID,
-					"event_type", ev.EventType,
-					"attempts", ev.Attempts+1,
-					"err", err,
-				)
-				continue
+		for _, event := range events {
+			if err := r.enqueue(ctx, event); err != nil {
+				if !errors.Is(err, asynq.SkipRetry) {
+					return err
+				}
+				r.logger.Error("invalid outbox event", "outbox_id", event.ID, "err", err)
+				// Finalize malformed events so they cannot block the relay on every poll.
 			}
-
-			if err := txOutbox.MarkPublished(ctx, ev.ID); err != nil {
+			if err := outbox.MarkPublished(ctx, event.ID); err != nil {
 				return err
 			}
 			processed++
@@ -96,50 +70,34 @@ func (r *OutboxRelay) ProcessBatch(ctx context.Context) (int, error) {
 		return nil
 	})
 	if err != nil {
-		return processed, err
+		return 0, err
 	}
 	return processed, nil
 }
 
-func (r *OutboxRelay) handleEvent(
-	ctx context.Context,
-	txOutbox *repository.OutboxRepository,
-	txNotif *repository.NotificationRepository,
-	ev model.OutboxEvent,
-) error {
-	_ = txOutbox
-
-	switch ev.EventType {
-	case model.EventEnrollmentConfirmed, model.EventEnrollmentRedirected:
-		var payload model.EnrollmentEventPayload
-		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
-			return fmt.Errorf("decode enrollment payload: %w", err)
-		}
-
-		pMsg, mMsg := BuildMessage(payload)
-
-		for _, msg := range []NotificationMessage{pMsg, mMsg} {
-			notif := &model.Notification{
-				UserID:         msg.UserID,
-				EnrollmentID:   payload.EnrollmentID,
-				EventType:      msg.EventType,
-				Title:          msg.Title,
-				Body:           msg.Body,
-				IdempotencyKey: msg.IdempotencyKey,
-			}
-			inserted, err := txNotif.CreateIdempotent(ctx, notif)
-			if err != nil {
-				return fmt.Errorf("insert notification %s: %w", msg.IdempotencyKey, err)
-			}
-			if inserted && msg.RecipientEmail != "" {
-				if err := r.mailer.Send(ctx, msg.RecipientEmail, msg.Title, msg.Body); err != nil {
-					return fmt.Errorf("send mail to %s: %w", msg.RecipientEmail, err)
-				}
-			}
-		}
-		return nil
-
-	default:
-		return fmt.Errorf("unsupported event type: %s", ev.EventType)
+func (r *OutboxRelay) enqueue(ctx context.Context, event model.OutboxEvent) error {
+	var payload model.EnrollmentEvent
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		return fmt.Errorf("decode outbox %d: %v: %w", event.ID, err, asynq.SkipRetry)
 	}
+	switch event.EventType {
+	case model.EventEnrollmentCreated, model.EventEnrollmentRedirected:
+	default:
+		return fmt.Errorf("outbox %d: %w: %w", event.ID, errUnknownEvent, asynq.SkipRetry)
+	}
+	if payload.ParticipantID <= 0 || payload.MentorUserID <= 0 || payload.ParticipantID == payload.MentorUserID {
+		return fmt.Errorf("invalid recipients for outbox %d: %w", event.ID, asynq.SkipRetry)
+	}
+	for _, id := range []int{payload.ParticipantID, payload.MentorUserID} {
+		job, err := json.Marshal(model.NotificationJob{OutboxID: event.ID, UserID: id, EventType: event.EventType, Event: payload})
+		if err != nil {
+			return err
+		}
+		_, err = r.queue.EnqueueContext(ctx, asynq.NewTask(notificationTaskType, job),
+			asynq.TaskID(fmt.Sprintf("notif:%d:%d", event.ID, id)), asynq.MaxRetry(5), asynq.Retention(24*time.Hour))
+		if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
+			return err
+		}
+	}
+	return nil
 }

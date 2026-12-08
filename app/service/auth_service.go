@@ -158,6 +158,14 @@ func (s *AuthService) issueTokens(ctx context.Context, u *model.User) (*model.Au
 	}, nil
 }
 
+// @Summary Registrasi peserta
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Param payload body model.RegisterRequest true "Data peserta"
+// @Success 201 {object} model.SuccessResponse{data=model.User}
+// @Failure 409,422 {object} model.ErrorResponse
+// @Router /auth/register [post]
 func (s *AuthService) RegisterHandler(c *fiber.Ctx) error {
 	var req model.RegisterRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -170,6 +178,14 @@ func (s *AuthService) RegisterHandler(c *fiber.Ctx) error {
 	return helper.Success(c, fiber.StatusCreated, "registrasi berhasil", u)
 }
 
+// @Summary Login
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Param payload body model.LoginRequest true "Kredensial"
+// @Success 200 {object} model.SuccessResponse{data=model.AuthTokens}
+// @Failure 401,422,429 {object} model.ErrorResponse
+// @Router /auth/login [post]
 func (s *AuthService) LoginHandler(c *fiber.Ctx) error {
 	var req model.LoginRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -182,6 +198,14 @@ func (s *AuthService) LoginHandler(c *fiber.Ctx) error {
 	return helper.Success(c, fiber.StatusOK, "login berhasil", tokens)
 }
 
+// @Summary Rotasi refresh token
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Param payload body model.RefreshRequest true "Refresh token"
+// @Success 200 {object} model.SuccessResponse{data=model.AuthTokens}
+// @Failure 401,422 {object} model.ErrorResponse
+// @Router /auth/refresh [post]
 func (s *AuthService) RefreshHandler(c *fiber.Ctx) error {
 	var req model.RefreshRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -194,6 +218,15 @@ func (s *AuthService) RefreshHandler(c *fiber.Ctx) error {
 	return helper.Success(c, fiber.StatusOK, "token diperbarui", tokens)
 }
 
+// @Summary Cabut refresh token
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param payload body model.LogoutRequest true "Refresh token"
+// @Success 204
+// @Failure 401,422 {object} model.ErrorResponse
+// @Router /auth/logout [post]
 func (s *AuthService) LogoutHandler(c *fiber.Ctx) error {
 	var req model.LogoutRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -205,6 +238,13 @@ func (s *AuthService) LogoutHandler(c *fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
+// @Summary Profil pengguna
+// @Tags auth
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} model.SuccessResponse{data=model.User}
+// @Failure 401 {object} model.ErrorResponse
+// @Router /auth/me [get]
 func (s *AuthService) MeHandler(c *fiber.Ctx) error {
 	u, err := s.Me(c.UserContext(), helper.GetUserID(c))
 	if err != nil {

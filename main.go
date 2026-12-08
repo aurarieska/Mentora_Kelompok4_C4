@@ -14,6 +14,7 @@ import (
 	"mentora/app/service"
 	"mentora/config"
 	"mentora/database"
+	"mentora/helper"
 	"mentora/route"
 )
 
@@ -54,6 +55,7 @@ func run(logger *slog.Logger) error {
 	}
 	defer pool.Close()
 
+	// Push 2 — auth
 	userRepo := repository.NewUserRepository(pool)
 	tokenRepo := repository.NewTokenRepository(pool)
 
@@ -64,8 +66,25 @@ func run(logger *slog.Logger) error {
 		RefreshTTLDays:   config.GetEnvInt("JWT_REFRESH_TTL_DAYS", 7),
 	})
 
+	// Push 3 — RBAC: load izin SEKALI saat startup. Fail closed:
+	// kegagalan di tahap ini membuat aplikasi tidak start.
+	roleRepo := repository.NewRoleRepository(pool)
+	permsMap, err := roleRepo.LoadPermissions(startCtx)
+	if err != nil {
+		return fmt.Errorf("load permissions: %w", err)
+	}
+	permSet := helper.NewPermissionSet(permsMap)
+	logger.Info("permissions loaded", "roles", permSet.Roles())
+
+	// Push 3 — Category CRUD
+	categoryRepo := repository.NewCategoryRepository(pool)
+	categorySvc := service.NewCategoryService(categoryRepo)
+
+	// Rakit app dan daftarkan rute
 	app := config.NewApp(logger, config.GetEnv("ALLOWED_ORIGINS", "http://localhost:5173"))
-	route.Register(app, authSvc, route.NewHealthHandler(pool.Ping, logger), jwtSecret, jwtIssuer)
+	healthHandler := route.NewHealthHandler(pool.Ping, logger)
+	route.Register(app, authSvc, healthHandler, jwtSecret, jwtIssuer)
+	route.RegisterCategoryRoutes(app, categorySvc, permSet, jwtSecret, jwtIssuer)
 
 	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

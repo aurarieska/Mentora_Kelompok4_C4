@@ -40,7 +40,7 @@ func sanitizeOrigins(raw string) string {
 	var safe []string
 	for _, part := range strings.Split(raw, ",") {
 		o := strings.TrimSpace(part)
-		if o != "" && o != "*" {
+		if o != "" && !strings.Contains(o, "*") {
 			safe = append(safe, o)
 		}
 	}

@@ -39,7 +39,6 @@ func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
 }
 
 // Register memasang rute Push 1 (health) dan Push 2 (auth).
-// Signature dipertahankan dari Push 2 agar route_test.go tidak rusak.
 func Register(
 	app *fiber.App,
 	authSvc *service.AuthService,
@@ -60,19 +59,6 @@ func Register(
 }
 
 // RegisterCategoryRoutes memasang endpoint /categories (Push 3).
-// Dipanggil terpisah dari Register agar rute Push 2 tetap kompatibel
-// mundur dan main.go bisa merakit dependensi tambahan (PermissionSet,
-// CategoryService) tanpa mengubah tanda tangan Register lama.
-//
-// Mapping izin paten (lihat MD Bagian I §2):
-//   - GET  /categories        -> mentor:read     (admin + peserta)
-//   - GET  /categories/:id    -> mentor:read     (admin + peserta)
-//   - POST /categories        -> category:manage (admin)
-//   - PUT  /categories/:id    -> category:manage (admin)
-//   - DEL  /categories/:id    -> category:manage (admin)
-//
-// Mentor TIDAK memiliki mentor:read maupun category:manage, sehingga
-// semua endpoint ini otomatis 403 bagi mentor — sesuai checklist Push 3.
 func RegisterCategoryRoutes(
 	app *fiber.App,
 	categorySvc *service.CategoryService,
@@ -92,4 +78,25 @@ func RegisterCategoryRoutes(
 	categories.Post("/", manage, categorySvc.CreateHandler)
 	categories.Put("/:id", manage, categorySvc.UpdateHandler)
 	categories.Delete("/:id", manage, categorySvc.DeleteHandler)
+}
+
+// RegisterMentorRoutes memasang endpoint /mentors (Push 4).
+// /mentors/me WAJIB didaftarkan sebelum /mentors/:id.
+func RegisterMentorRoutes(
+	app *fiber.App,
+	mentorSvc *service.MentorService,
+	permSet *helper.PermissionSet,
+	jwtSecret, jwtIssuer string,
+) {
+	api := app.Group("/api/v1")
+	requireAuth := middleware.RequireAuth(jwtSecret, jwtIssuer)
+
+	mentors := api.Group("/mentors", requireAuth)
+
+	read := middleware.RequirePermission(permSet, "mentor:read")
+	quotaOwn := middleware.RequirePermission(permSet, "quota:update-own")
+
+	mentors.Get("/me", quotaOwn, mentorSvc.MeHandler)
+	mentors.Get("/:id", read, mentorSvc.DetailHandler)
+	mentors.Patch("/:id/quota", quotaOwn, mentorSvc.UpdateQuotaHandler)
 }

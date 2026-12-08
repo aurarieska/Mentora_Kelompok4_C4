@@ -37,8 +37,6 @@ func main() {
 	}
 }
 
-// run merakit dependensi dan menjalankan server sampai menerima SIGINT/SIGTERM.
-// Dipisah dari main agar defer (pool.Close) tetap jalan saat terjadi error.
 func run(logger *slog.Logger) error {
 	jwtSecret := config.GetEnv("JWT_SECRET", "")
 	if len(jwtSecret) < minJWTSecretLength {
@@ -66,8 +64,7 @@ func run(logger *slog.Logger) error {
 		RefreshTTLDays:   config.GetEnvInt("JWT_REFRESH_TTL_DAYS", 7),
 	})
 
-	// Push 3 — RBAC: load izin SEKALI saat startup. Fail closed:
-	// kegagalan di tahap ini membuat aplikasi tidak start.
+	// Push 3 — RBAC
 	roleRepo := repository.NewRoleRepository(pool)
 	permsMap, err := roleRepo.LoadPermissions(startCtx)
 	if err != nil {
@@ -80,11 +77,15 @@ func run(logger *slog.Logger) error {
 	categoryRepo := repository.NewCategoryRepository(pool)
 	categorySvc := service.NewCategoryService(categoryRepo)
 
-	// Rakit app dan daftarkan rute
+	// Push 4 — Mentor profile & quota
+	mentorRepo := repository.NewMentorRepository(pool)
+	mentorSvc := service.NewMentorService(mentorRepo)
+
 	app := config.NewApp(logger, config.GetEnv("ALLOWED_ORIGINS", "http://localhost:5173"))
 	healthHandler := route.NewHealthHandler(pool.Ping, logger)
 	route.Register(app, authSvc, healthHandler, jwtSecret, jwtIssuer)
 	route.RegisterCategoryRoutes(app, categorySvc, permSet, jwtSecret, jwtIssuer)
+	route.RegisterMentorRoutes(app, mentorSvc, permSet, jwtSecret, jwtIssuer)
 
 	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

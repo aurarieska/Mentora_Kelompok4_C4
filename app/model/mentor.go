@@ -25,3 +25,29 @@ type UpdateQuotaRequest struct {
 	Quota   *int `json:"quota"   validate:"required,quota"`
 	Version *int `json:"version" validate:"required,min=1"`
 }
+
+// CreateMentorRequest — DTO PATEN (MD §10) untuk POST /admin/mentors (Push 5).
+// Cegah mass assignment: TIDAK ADA field Role, Quota, EnrolledCount, Version.
+// Field asing di body JSON akan diabaikan oleh BodyParser Fiber.
+// Service wajib menetapkan role="mentor", quota=10, enrolled_count=0, version=1,
+// is_active=true di sisi server (MD §3.2).
+type CreateMentorRequest struct {
+	Name       string `json:"name"        validate:"required,min=3,max=100"`
+	Email      string `json:"email"       validate:"required,email,max=100"`
+	Password   string `json:"password"    validate:"required,min=8,strongpassword"`
+	CategoryID int    `json:"category_id" validate:"required,min=1"`
+	Bio        string `json:"bio"         validate:"max=500"`
+}
+
+// UpdateMentorRequest — DTO PATEN (MD §10) untuk PATCH /admin/mentors/:id (Push 5).
+// Pointer + omitnil: field yang tidak dikirim bernilai nil → tidak diubah.
+// Cegah mass assignment: TIDAK ADA field Role, Quota, EnrolledCount, Version.
+//
+// MD §3.2 point 4 & check Push 5: perubahan category_id ditolak dengan
+// 409 MENTOR_HAS_MENTEES bila mentor sudah memiliki peserta.
+type UpdateMentorRequest struct {
+	Name       *string `json:"name"        validate:"omitnil,min=3,max=100"`
+	Bio        *string `json:"bio"         validate:"omitnil,max=500"`
+	CategoryID *int    `json:"category_id" validate:"omitnil,min=1"`
+	IsActive   *bool   `json:"is_active"`
+}

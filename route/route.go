@@ -9,6 +9,7 @@ import (
 
 	"mentora/app/model"
 	"mentora/app/service"
+	"mentora/helper"
 	"mentora/middleware"
 )
 
@@ -38,13 +39,20 @@ func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
 }
 
 // Register mendaftarkan seluruh rute API v1.
+//
 // Push 4 menambahkan mentorSvc untuk /mentors/me, /mentors/:id, /mentors/:id/quota.
-// mentorSvc boleh nil pada test lama yang hanya menguji alur auth (Push 2) —
-// handler mentor baru dibind, tetapi tidak akan dipanggil.
+// Push 5 menambahkan adminMentorSvc + perms untuk /admin/mentors/* dengan
+// middleware RequirePermission("mentor:manage") (MD §4 row 17–20).
+//
+// mentorSvc, adminMentorSvc, perms boleh nil pada test lama (Push 2) yang hanya
+// menguji alur auth — handler terkait tidak akan dibind, tetapi Register tetap
+// bekerja.
 func Register(
 	app *fiber.App,
 	authSvc *service.AuthService,
 	mentorSvc *service.MentorService,
+	adminMentorSvc *service.AdminMentorService,
+	perms *helper.PermissionSet,
 	healthHandler fiber.Handler,
 	jwtSecret, jwtIssuer string,
 ) {
@@ -67,5 +75,17 @@ func Register(
 		mentors.Get("/me", mentorSvc.MeHandler)
 		mentors.Get("/:id", mentorSvc.DetailHandler)
 		mentors.Patch("/:id/quota", mentorSvc.UpdateQuotaHandler)
+	}
+
+	// Push 5 — Admin Mentor CRUD (MD §4 row 17–20).
+	// Butuh izin "mentor:manage" (hanya admin). PermissionSet wajib tersedia;
+	// bila perms nil (test lama) grup ini tidak dibind.
+	if adminMentorSvc != nil && perms != nil {
+		requireMentorManage := middleware.RequirePermission(perms, "mentor:manage")
+		admin := api.Group("/admin", requireAuth, requireMentorManage)
+		admin.Post("/mentors", adminMentorSvc.CreateHandler)
+		admin.Get("/mentors", adminMentorSvc.ListHandler)
+		admin.Patch("/mentors/:id", adminMentorSvc.UpdateHandler)
+		admin.Delete("/mentors/:id", adminMentorSvc.DeleteHandler)
 	}
 }

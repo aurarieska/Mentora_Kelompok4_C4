@@ -3,6 +3,10 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
 
 	"mentora/app/model"
 )
@@ -163,4 +167,163 @@ func (r *MentorRepository) UpdateQuota(ctx context.Context, id, quota, version i
 		return model.Mentor{}, ErrVersionConflict
 	}
 	return model.Mentor{}, ErrQuotaBelowCurrent
+}
+
+// -----------------------------------------------------------------------------
+// Push 5 — Admin Mentor CRUD.
+// -----------------------------------------------------------------------------
+
+// HasEnrollments mengembalikan true bila mentor id sudah memiliki setidaknya
+// satu baris di tabel enrollments. Dipakai oleh admin service sebelum mengubah
+// kategori (409 MENTOR_HAS_MENTEES) atau menghapus mentor (409
+// MENTOR_HAS_ENROLLMENTS) sesuai MD §3.2 poin 4 dan §3.8.
+func (r *MentorRepository) HasEnrollments(ctx context.Context, mentorID int) (bool, error) {
+	const q = `SELECT EXISTS(SELECT 1 FROM enrollments WHERE mentor_id = $1)`
+	var exists bool
+	if err := r.db.QueryRow(ctx, q, mentorID).Scan(&exists); err != nil {
+		return false, mapPgError(err)
+	}
+	return exists, nil
+}
+
+// UpdateProfile menerapkan perubahan parsial pada kolom mentor non-kuota
+// (bio, category_id, is_active). Field nil dilewati.
+//
+// Field name mentor TIDAK diubah di sini karena berasal dari tabel users;
+// admin service akan memanggil UserRepository.UpdateName pada transaksi sama.
+//
+// Mengembalikan ErrNotFound jika id tidak ada. SQLSTATE 23503 (FK violation
+// pada category_id yang tidak ada) dipetakan ke ErrInUse oleh mapPgError —
+// admin service bisa menerjemahkannya bila diperlukan (Push 5 sudah
+// melakukan pre-check kategori sebelum UpdateProfile, jadi kondisi ini
+// hanya terjadi pada race).
+func (r *MentorRepository) UpdateProfile(
+	ctx context.Context,
+	id int,
+	bio *string,
+	categoryID *int,
+	isActive *bool,
+) error {
+	sets := []string{"updated_at = now()"}
+	args := make([]any, 0, 4)
+	idx := 1
+
+	if bio != nil {
+		sets = append(sets, fmt.Sprintf("bio = $%d", idx))
+		args = append(args, *bio)
+		idx++
+	}
+	if categoryID != nil {
+		sets = append(sets, fmt.Sprintf("category_id = $%d", idx))
+		args = append(args, *categoryID)
+		idx++
+	}
+	if isActive != nil {
+		sets = append(sets, fmt.Sprintf("is_active = $%d", idx))
+		args = append(args, *isActive)
+		idx++
+	}
+
+	// Tidak ada kolom mentor yang berubah → tidak perlu UPDATE mentors.
+	// Jalankan touch updated_at saja supaya baris tetap "tersentuh" bila
+	// admin hanya mengubah nama (yang disimpan di users). Namun kalau id
+	// tidak ada, kita harus tetap mengembalikan ErrNotFound. Untuk jaga
+	// kontrak, lakukan touch minimal.
+	if len(sets) == 1 {
+		const q = `UPDATE mentors SET updated_at = now() WHERE id = $1`
+		ct, err := r.db.Exec(ctx, q, id)
+		if err != nil {
+			return mapPgError(err)
+		}
+		if ct.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+
+	args = append(args, id)
+	q := fmt.Sprintf("UPDATE mentors SET %s WHERE id = $%d",
+		strings.Join(sets, ", "), idx)
+
+	ct, err := r.db.Exec(ctx, q, args...)
+	if err != nil {
+		return mapPgError(err)
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Delete menghapus satu baris mentor. FK mentors.user_id REFERENCES
+// users(id) ON DELETE RESTRICT, sehingga admin service WAJIB menghapus
+// baris users terpisah SESUDAH mentor dihapus (dalam transaksi yang sama).
+//
+// Mengembalikan ErrNotFound jika id tidak ada; ErrInUse (SQLSTATE 23503)
+// jika masih ada enrollments yang mereferensikan mentor (seharusnya sudah
+// dicegah oleh HasEnrollments di admin service, ini guard tambahan).
+func (r *MentorRepository) Delete(ctx context.Context, id int) error {
+	const q = `DELETE FROM mentors WHERE id = $1`
+	ct, err := r.db.Exec(ctx, q, id)
+	if err != nil {
+		return mapPgError(err)
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListAll mengembalikan seluruh mentor untuk admin, termasuk yang
+// is_active=false (MD §4 row 18). Filter opsional berdasarkan category_id.
+// Belum paginasi cursor; Push 7/6 yang akan menambahkan helper cursor.
+func (r *MentorRepository) ListAll(ctx context.Context, categoryID *int) ([]model.Mentor, error) {
+	const base = `
+		SELECT m.id, m.user_id, u.name, u.email, m.category_id, m.bio,
+		       m.quota, m.enrolled_count, m.version, m.is_active,
+		       m.created_at, m.updated_at
+		FROM mentors m
+		JOIN users u ON u.id = m.user_id`
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if categoryID != nil {
+		q := base + ` WHERE m.category_id = $1 ORDER BY m.created_at DESC, m.id DESC`
+		rows, err = r.db.Query(ctx, q, *categoryID)
+	} else {
+		q := base + ` ORDER BY m.created_at DESC, m.id DESC`
+		rows, err = r.db.Query(ctx, q)
+	}
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	defer rows.Close()
+
+	out := make([]model.Mentor, 0)
+	for rows.Next() {
+		var m model.Mentor
+		if err := rows.Scan(
+			&m.ID,
+			&m.UserID,
+			&m.Name,
+			&m.Email,
+			&m.CategoryID,
+			&m.Bio,
+			&m.Quota,
+			&m.EnrolledCount,
+			&m.Version,
+			&m.IsActive,
+			&m.CreatedAt,
+			&m.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

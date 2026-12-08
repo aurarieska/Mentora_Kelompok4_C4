@@ -14,6 +14,7 @@ import (
 	"mentora/app/service"
 	"mentora/config"
 	"mentora/database"
+	"mentora/helper"
 	"mentora/route"
 )
 
@@ -54,15 +55,25 @@ func run(logger *slog.Logger) error {
 	}
 	defer pool.Close()
 
-	// --- Push 4: instantiasi TxManager & MentorRepository ---------------------
-	// TxManager dipakai mulai Push 5 (admin create mentor dalam satu tx) dan
-	// Push 7 (enrollment transactional). Diinstansiasi di sini agar perakitan
-	// dependensi terpusat di main.go (MD §7 "Perakitan dependensi hanya di main.go").
+	// --- Repositories --------------------------------------------------------
 	userRepo := repository.NewUserRepository(pool)
 	tokenRepo := repository.NewTokenRepository(pool)
 	mentorRepo := repository.NewMentorRepository(pool)
-	_ = repository.NewTxManager(pool) // wiring untuk Push 5/7
+	categoryRepo := repository.NewCategoryRepository(pool)
+	roleRepo := repository.NewRoleRepository(pool)
+	txManager := repository.NewTxManager(pool)
 
+	// --- RBAC: load PermissionSet sekali saat startup, fail closed (MD §2) ---
+	// Push 5 memerlukan middleware RequirePermission("mentor:manage") pada
+	// /admin/mentors/* (MD §4 row 17–20). Jika gagal load, aplikasi tidak start.
+	permsMap, err := roleRepo.LoadPermissions(startCtx)
+	if err != nil {
+		return fmt.Errorf("load permissions: %w", err)
+	}
+	permSet := helper.NewPermissionSet(permsMap)
+	logger.Info("permissions loaded", "roles", permSet.Roles())
+
+	// --- Services ------------------------------------------------------------
 	authSvc := service.NewAuthService(userRepo, tokenRepo, service.AuthConfig{
 		JWTSecret:        jwtSecret,
 		JWTIssuer:        jwtIssuer,
@@ -70,9 +81,19 @@ func run(logger *slog.Logger) error {
 		RefreshTTLDays:   config.GetEnvInt("JWT_REFRESH_TTL_DAYS", 7),
 	})
 	mentorSvc := service.NewMentorService(mentorRepo)
+	adminMentorSvc := service.NewAdminMentorService(txManager, userRepo, categoryRepo, mentorRepo)
 
 	app := config.NewApp(logger, config.GetEnv("ALLOWED_ORIGINS", "http://localhost:5173"))
-	route.Register(app, authSvc, mentorSvc, route.NewHealthHandler(pool.Ping, logger), jwtSecret, jwtIssuer)
+	route.Register(
+		app,
+		authSvc,
+		mentorSvc,
+		adminMentorSvc,
+		permSet,
+		route.NewHealthHandler(pool.Ping, logger),
+		jwtSecret,
+		jwtIssuer,
+	)
 
 	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

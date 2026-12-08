@@ -54,14 +54,14 @@ func newErrorHandler(logger *slog.Logger) fiber.ErrorHandler {
 	return func(c *fiber.Ctx, err error) error {
 		reqID := helper.GetRequestID(c)
 
-		var se *helper.StatusError
-		if errors.As(err, &se) {
-			return c.Status(se.Status).JSON(model.ErrorResponse{
+		var appErr *helper.AppError
+		if errors.As(err, &appErr) {
+			return c.Status(appErr.Status).JSON(model.ErrorResponse{
 				Success:   false,
-				Code:      se.Code,
-				Message:   se.Message,
+				Code:      appErr.Code,
+				Message:   appErr.Message,
 				RequestID: reqID,
-				Fields:    se.Fields,
+				Fields:    appErr.Fields,
 			})
 		}
 

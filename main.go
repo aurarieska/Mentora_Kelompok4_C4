@@ -38,13 +38,17 @@ func main() {
 }
 
 // run merakit dependensi dan menjalankan server sampai menerima SIGINT/SIGTERM.
-// Dipisah dari main agar defer (pool.Close) tetap jalan saat terjadi error.
 func run(logger *slog.Logger) error {
 	jwtSecret := config.GetEnv("JWT_SECRET", "")
 	if len(jwtSecret) < minJWTSecretLength {
 		return errors.New("JWT_SECRET must be at least 32 characters")
 	}
 	jwtIssuer := config.GetEnv("JWT_ISSUER", "mentora")
+
+	// Push 6: daftarkan validator range kuota (1..service.MaxQuota).
+	if err := helper.RegisterIntRange("quota", 1, service.MaxQuota); err != nil {
+		return fmt.Errorf("register quota validator: %w", err)
+	}
 
 	startCtx, cancelStart := context.WithTimeout(context.Background(), startupTimeout)
 	defer cancelStart()
@@ -64,8 +68,6 @@ func run(logger *slog.Logger) error {
 	txManager := repository.NewTxManager(pool)
 
 	// --- RBAC: load PermissionSet sekali saat startup, fail closed (MD §2) ---
-	// Push 5 memerlukan middleware RequirePermission("mentor:manage") pada
-	// /admin/mentors/* (MD §4 row 17–20). Jika gagal load, aplikasi tidak start.
 	permsMap, err := roleRepo.LoadPermissions(startCtx)
 	if err != nil {
 		return fmt.Errorf("load permissions: %w", err)
@@ -80,15 +82,21 @@ func run(logger *slog.Logger) error {
 		AccessTTLMinutes: config.GetEnvInt("JWT_ACCESS_TTL_MINUTES", 15),
 		RefreshTTLDays:   config.GetEnvInt("JWT_REFRESH_TTL_DAYS", 7),
 	})
+	categorySvc := service.NewCategoryService(categoryRepo)
 	mentorSvc := service.NewMentorService(mentorRepo)
 	adminMentorSvc := service.NewAdminMentorService(txManager, userRepo, categoryRepo, mentorRepo)
+	mentorListSvc := service.NewMentorListService(categoryRepo, mentorRepo)
+	mentorMenteesSvc := service.NewMentorMenteesService(mentorRepo, mentorRepo)
 
 	app := config.NewApp(logger, config.GetEnv("ALLOWED_ORIGINS", "http://localhost:5173"))
 	route.Register(
 		app,
 		authSvc,
+		categorySvc,
 		mentorSvc,
 		adminMentorSvc,
+		mentorListSvc,
+		mentorMenteesSvc,
 		permSet,
 		route.NewHealthHandler(pool.Ping, logger),
 		jwtSecret,

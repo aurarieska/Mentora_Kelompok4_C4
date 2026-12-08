@@ -23,11 +23,15 @@ func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
 
 		if err := pingDB(ctx); err != nil {
 			logger.Error("health check db failed", "err", err)
+			reqID := helper.GetRequestID(c)
+			if reqID == "" {
+				reqID = c.GetRespHeader(fiber.HeaderXRequestID)
+			}
 			return c.Status(fiber.StatusServiceUnavailable).JSON(model.ErrorResponse{
 				Success:   false,
 				Code:      "DB_DOWN",
 				Message:   "database tidak dapat dihubungi",
-				RequestID: c.GetRespHeader(fiber.HeaderXRequestID),
+				RequestID: reqID,
 			})
 		}
 
@@ -38,20 +42,17 @@ func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
 	}
 }
 
-// Register mendaftarkan seluruh rute API v1.
-//
-// Push 4 menambahkan mentorSvc untuk /mentors/me, /mentors/:id, /mentors/:id/quota.
-// Push 5 menambahkan adminMentorSvc + perms untuk /admin/mentors/* dengan
-// middleware RequirePermission("mentor:manage") (MD §4 row 17–20).
-//
-// mentorSvc, adminMentorSvc, perms boleh nil pada test lama (Push 2) yang hanya
-// menguji alur auth — handler terkait tidak akan dibind, tetapi Register tetap
-// bekerja.
+// Register mendaftarkan seluruh rute API v1 (Push 1–6).
+// Parameter service selain authSvc boleh nil pada test lama (Push 2) agar
+// kompatibel mundur.
 func Register(
 	app *fiber.App,
 	authSvc *service.AuthService,
+	categorySvc *service.CategoryService,
 	mentorSvc *service.MentorService,
 	adminMentorSvc *service.AdminMentorService,
+	mentorListSvc *service.MentorListService,
+	mentorMenteesSvc *service.MentorMenteesService,
 	perms *helper.PermissionSet,
 	healthHandler fiber.Handler,
 	jwtSecret, jwtIssuer string,
@@ -68,18 +69,40 @@ func Register(
 	auth.Post("/logout", requireAuth, authSvc.LogoutHandler)
 	auth.Get("/me", requireAuth, authSvc.MeHandler)
 
-	if mentorSvc != nil {
-		// PATEN (MD §4 catatan routing): /mentors/me WAJIB didaftarkan SEBELUM
-		// /mentors/:id karena Fiber mencocokkan rute pertama yang sesuai.
-		mentors := api.Group("/mentors", requireAuth)
-		mentors.Get("/me", mentorSvc.MeHandler)
-		mentors.Get("/:id", mentorSvc.DetailHandler)
-		mentors.Patch("/:id/quota", mentorSvc.UpdateQuotaHandler)
+	// Push 3 & Push 6 — Categories + Mentor List per Kategori.
+	if perms != nil && (categorySvc != nil || mentorListSvc != nil) {
+		requireMentorRead := middleware.RequirePermission(perms, "mentor:read")
+		requireCategoryManage := middleware.RequirePermission(perms, "category:manage")
+
+		categories := api.Group("/categories", requireAuth)
+		if categorySvc != nil {
+			categories.Get("/", requireMentorRead, categorySvc.ListHandler)
+			categories.Get("/:id", requireMentorRead, categorySvc.DetailHandler)
+			categories.Post("/", requireCategoryManage, categorySvc.CreateHandler)
+			categories.Put("/:id", requireCategoryManage, categorySvc.UpdateHandler)
+			categories.Delete("/:id", requireCategoryManage, categorySvc.DeleteHandler)
+		}
+		if mentorListSvc != nil {
+			categories.Get("/:id/mentors", requireMentorRead, mentorListSvc.ListByCategoryHandler)
+		}
 	}
 
-	// Push 5 — Admin Mentor CRUD (MD §4 row 17–20).
-	// Butuh izin "mentor:manage" (hanya admin). PermissionSet wajib tersedia;
-	// bila perms nil (test lama) grup ini tidak dibind.
+	// Push 4 & Push 6 — Mentor profile, quota, dan daftar peserta bimbingan.
+	if mentorSvc != nil || (mentorMenteesSvc != nil && perms != nil) {
+		// PATEN (MD §4): /mentors/me WAJIB didaftarkan SEBELUM /mentors/:id.
+		mentors := api.Group("/mentors", requireAuth)
+		if mentorSvc != nil {
+			mentors.Get("/me", mentorSvc.MeHandler)
+			mentors.Get("/:id", mentorSvc.DetailHandler)
+			mentors.Patch("/:id/quota", mentorSvc.UpdateQuotaHandler)
+		}
+		if mentorMenteesSvc != nil && perms != nil {
+			requireReadMentees := middleware.RequirePermission(perms, "enrollment:read-mentees")
+			mentors.Get("/:id/mentees", requireReadMentees, mentorMenteesSvc.MenteesHandler)
+		}
+	}
+
+	// Push 5 — Admin Mentor CRUD.
 	if adminMentorSvc != nil && perms != nil {
 		requireMentorManage := middleware.RequirePermission(perms, "mentor:manage")
 		admin := api.Group("/admin", requireAuth, requireMentorManage)

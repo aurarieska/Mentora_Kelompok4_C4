@@ -48,7 +48,7 @@ func validateStrongPassword(fl validator.FieldLevel) bool {
 
 func ParseAndValidate(c *fiber.Ctx, dst any) error {
 	if err := c.BodyParser(dst); err != nil {
-		return NewError(fiber.StatusBadRequest, "INVALID_JSON", "body JSON tidak valid")
+		return BadRequest("INVALID_JSON", "body JSON tidak valid")
 	}
 
 	if err := validate.Struct(dst); err != nil {
@@ -59,7 +59,7 @@ func ParseAndValidate(c *fiber.Ctx, dst any) error {
 			}
 			return NewValidationError(fields)
 		}
-		return NewError(fiber.StatusBadRequest, "INVALID_JSON", "body JSON tidak valid")
+		return BadRequest("INVALID_JSON", "body JSON tidak valid")
 	}
 	return nil
 }
@@ -76,6 +76,8 @@ func validationMessage(fe validator.FieldError) string {
 		return "maksimal " + fe.Param() + " karakter"
 	case "strongpassword":
 		return "harus mengandung huruf besar, huruf kecil, dan angka (maksimal 72 byte)"
+	case "quota":
+		return "kuota harus 1 sampai 10"
 	default:
 		return "nilai tidak valid"
 	}

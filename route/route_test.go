@@ -105,6 +105,36 @@ func (m *memTokens) RevokeByHashAndUser(_ context.Context, tokenHash string, use
 	return nil
 }
 
+type stubCatFinder struct{}
+
+func (stubCatFinder) FindByID(_ context.Context, id int) (*model.Category, error) {
+	if id != 1 {
+		return nil, repository.ErrNotFound
+	}
+	return &model.Category{ID: 1, Name: "UI/UX"}, nil
+}
+
+type stubMentorStore struct{}
+
+func (stubMentorStore) ListActiveByCategory(_ context.Context, _ int, _ *time.Time, _ *int, _ int) ([]model.Mentor, error) {
+	return []model.Mentor{
+		{ID: 1, UserID: 10, Name: "Rina", CategoryID: 1, Bio: "UI", Quota: 10, EnrolledCount: 2, IsActive: true, CreatedAt: time.Now()},
+	}, nil
+}
+
+func (stubMentorStore) FindByID(_ context.Context, id int) (model.Mentor, error) {
+	if id != 1 {
+		return model.Mentor{}, repository.ErrNotFound
+	}
+	return model.Mentor{ID: 1, UserID: 10, Name: "Rina", CategoryID: 1, IsActive: true}, nil
+}
+
+func (stubMentorStore) ListMenteesByMentor(_ context.Context, _ int) ([]model.MenteeItem, error) {
+	return []model.MenteeItem{
+		{EnrollmentID: 1, ParticipantID: 50, Name: "Aufaa", Email: "aufaa@example.com", CategoryID: 1},
+	}, nil
+}
+
 func TestNewHealthHandler(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
@@ -155,11 +185,7 @@ func TestAuthHTTPPipeline(t *testing.T) {
 
 	app := config.NewApp(logger, "*")
 	ok := func(context.Context) error { return nil }
-	// Push 4: Register signature bertambah mentorSvc.
-	// Push 5: Register signature bertambah adminMentorSvc + perms (keduanya nil
-	// di sini → grup /admin/mentors tidak dibind; test ini hanya menguji alur
-	// auth Push 2, perilaku tidak berubah).
-	Register(app, authSvc, nil, nil, nil, NewHealthHandler(ok, logger), secret, issuer)
+	Register(app, authSvc, nil, nil, nil, nil, nil, nil, NewHealthHandler(ok, logger), secret, issuer)
 
 	doReq := func(method, path, body, bearer string) (*http.Response, []byte) {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
@@ -303,5 +329,65 @@ func TestAuthHTTPPipeline(t *testing.T) {
 		`{"email":"missing@example.com","password":"Salah1234"}`, "")
 	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" || !strings.Contains(string(raw), `"TOO_MANY_REQUESTS"`) {
 		t.Fatalf("6th login = %d retry=%q body=%s", resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+	}
+}
+
+func TestPush6HTTPPipeline(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	secret := "test-jwt-secret-key-at-least-32-chars"
+	issuer := "mentora"
+
+	authSvc := service.NewAuthService(newMemUsers(), newMemTokens(), service.AuthConfig{
+		JWTSecret: secret,
+		JWTIssuer: issuer,
+	})
+	store := stubMentorStore{}
+	listSvc := service.NewMentorListService(stubCatFinder{}, store)
+	menteesSvc := service.NewMentorMenteesService(store, store)
+
+	perms := helper.NewPermissionSet(map[string]map[string]bool{
+		"peserta": {"mentor:read": true},
+		"mentor":  {"enrollment:read-mentees": true},
+	})
+
+	app := config.NewApp(logger, "http://localhost:5173")
+	ok := func(context.Context) error { return nil }
+	Register(app, authSvc, nil, nil, nil, listSvc, menteesSvc, perms, NewHealthHandler(ok, logger), secret, issuer)
+
+	pesertaTok, _ := helper.GenerateAccessToken(50, "peserta", secret, issuer, 15)
+	mentorOwnerTok, _ := helper.GenerateAccessToken(10, "mentor", secret, issuer, 15)
+	mentorOtherTok, _ := helper.GenerateAccessToken(99, "mentor", secret, issuer, 15)
+
+	// 1. Peserta GET /categories/1/mentors -> 200 JSON
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/categories/1/mentors", nil)
+	req.Header.Set("Authorization", "Bearer "+pesertaTok)
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// 2. Mentor pemilik GET /mentors/1/mentees -> 200
+	reqMentees := httptest.NewRequest(http.MethodGet, "/api/v1/mentors/1/mentees", nil)
+	reqMentees.Header.Set("Authorization", "Bearer "+mentorOwnerTok)
+	respMentees, err := app.Test(reqMentees)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respMentees.StatusCode != http.StatusOK {
+		t.Fatalf("owner mentees status = %d, want 200", respMentees.StatusCode)
+	}
+
+	// 3. Mentor bukan pemilik GET /mentors/1/mentees -> 403 NOT_OWNER
+	reqOther := httptest.NewRequest(http.MethodGet, "/api/v1/mentors/1/mentees", nil)
+	reqOther.Header.Set("Authorization", "Bearer "+mentorOtherTok)
+	respOther, err := app.Test(reqOther)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respOther.StatusCode != http.StatusForbidden {
+		t.Fatalf("other mentor status = %d, want 403", respOther.StatusCode)
 	}
 }

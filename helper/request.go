@@ -24,18 +24,14 @@ func newValidator() *validator.Validate {
 	return v
 }
 
-func RegisterIntRange(tag string, minVal, maxVal int) error {
-	return validate.RegisterValidation(tag, func(fl validator.FieldLevel) bool {
-		if fl.Field().Kind() != reflect.Int {
-			return false
-		}
-		v := int(fl.Field().Int())
-		return v >= minVal && v <= maxVal
-	})
-}
+// bcrypt hanya menerima maksimal 72 byte.
+const maxPasswordBytes = 72
 
 func validateStrongPassword(fl validator.FieldLevel) bool {
 	s := fl.Field().String()
+	if len(s) > maxPasswordBytes {
+		return false
+	}
 	var hasUpper, hasLower, hasDigit bool
 	for _, r := range s {
 		switch {
@@ -79,9 +75,7 @@ func validationMessage(fe validator.FieldError) string {
 	case "max":
 		return "maksimal " + fe.Param() + " karakter"
 	case "strongpassword":
-		return "harus mengandung huruf besar, huruf kecil, dan angka"
-	case "quota":
-		return "kuota harus di antara 1 sampai 10"
+		return "harus mengandung huruf besar, huruf kecil, dan angka (maksimal 72 byte)"
 	default:
 		return "nilai tidak valid"
 	}

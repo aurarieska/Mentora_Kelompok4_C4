@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"mentora/app/model"
@@ -77,25 +78,54 @@ func TestRemainingQuota(t *testing.T) {
 }
 
 func TestFallbackOrder(t *testing.T) {
-	cands := []model.Mentor{
-		{ID: 1, Quota: 10, EnrolledCount: 5, IsActive: true},
-		{ID: 5, Quota: 10, EnrolledCount: 7, IsActive: true},
-		{ID: 3, Quota: 10, EnrolledCount: 7, IsActive: true},
-		{ID: 4, Quota: 10, EnrolledCount: 0, IsActive: false},
-		{ID: 2, Quota: 5, EnrolledCount: 5, IsActive: true},
-		{ID: 6, Quota: 10, EnrolledCount: 2, IsActive: true},
+	mentor := func(id, quota, enrolled int, active bool) model.Mentor {
+		return model.Mentor{ID: id, Quota: quota, EnrolledCount: enrolled, IsActive: active}
 	}
 
-	got := FallbackOrder(cands, 1)
-	wantIDs := []int{6, 3, 5, 2}
-
-	if len(got) != len(wantIDs) {
-		t.Fatalf("len(FallbackOrder) = %d, want %d", len(got), len(wantIDs))
+	tests := []struct {
+		name     string
+		cands    []model.Mentor
+		chosenID int
+		wantIDs  []int
+	}{
+		{
+			name: "most remaining first, tie by smallest id, full one last",
+			cands: []model.Mentor{
+				mentor(1, 10, 5, true),
+				mentor(5, 10, 7, true),
+				mentor(3, 10, 7, true),
+				mentor(4, 10, 0, false),
+				mentor(2, 5, 5, true),
+				mentor(6, 10, 2, true),
+			},
+			chosenID: 1,
+			wantIDs:  []int{6, 3, 5, 2},
+		},
+		{
+			name:     "all full are still included",
+			cands:    []model.Mentor{mentor(3, 4, 4, true), mentor(2, 5, 5, true)},
+			chosenID: 1,
+			wantIDs:  []int{2, 3},
+		},
+		{
+			name:     "only the chosen mentor",
+			cands:    []model.Mentor{mentor(1, 10, 10, true)},
+			chosenID: 1,
+			wantIDs:  []int{},
+		},
+		{name: "no candidates", cands: nil, chosenID: 1, wantIDs: []int{}},
 	}
-	for i, wantID := range wantIDs {
-		if got[i].ID != wantID {
-			t.Fatalf("FallbackOrder[%d].ID = %d, want %d (full=%v)", i, got[i].ID, wantID, got)
-		}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotIDs := []int{}
+			for _, m := range FallbackOrder(tc.cands, tc.chosenID) {
+				gotIDs = append(gotIDs, m.ID)
+			}
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("FallbackOrder ids = %v, want %v", gotIDs, tc.wantIDs)
+			}
+		})
 	}
 }
 

@@ -21,7 +21,6 @@ import (
 	"mentora/app/service"
 	"mentora/config"
 	"mentora/helper"
-	"mentora/middleware"
 )
 
 type memUsers struct {
@@ -106,62 +105,23 @@ func (m *memTokens) RevokeByHashAndUser(_ context.Context, tokenHash string, use
 	return nil
 }
 
-type memMentors struct {
-	mu      sync.Mutex
-	mentors map[int]*model.Mentor
-}
-
-func (m *memMentors) FindByID(_ context.Context, id int) (*model.Mentor, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	row, ok := m.mentors[id]
-	if !ok {
-		return nil, repository.ErrNotFound
-	}
-	cp := *row
-	return &cp, nil
-}
-
-func (m *memMentors) UpdateQuota(_ context.Context, mentorID, newQuota, expectedVersion int) (*model.Mentor, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	row, ok := m.mentors[mentorID]
-	if !ok {
-		return nil, repository.ErrNotFound
-	}
-	if row.Version != expectedVersion {
-		return nil, repository.ErrVersionConflict
-	}
-	if newQuota < row.EnrolledCount {
-		return nil, repository.ErrQuotaBelowCurrent
-	}
-	row.Quota = newQuota
-	row.Version++
-	cp := *row
-	return &cp, nil
-}
-
 func TestNewHealthHandler(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	ok := func(context.Context) error { return nil }
-	fail := func(context.Context) error { return context.DeadlineExceeded }
 
 	tests := []struct {
 		name       string
 		db         Pinger
-		redis      Pinger
 		wantStatus int
 		wantSubstr string
 	}{
-		{name: "all healthy", db: ok, redis: ok, wantStatus: 200, wantSubstr: `"redis":"ok"`},
-		{name: "db down", db: fail, redis: ok, wantStatus: 503, wantSubstr: `"DB_DOWN"`},
-		{name: "redis down", db: ok, redis: fail, wantStatus: 503, wantSubstr: `"REDIS_DOWN"`},
+		{name: "db up", db: func(context.Context) error { return nil }, wantStatus: 200, wantSubstr: `"db":"ok"`},
+		{name: "db down", db: func(context.Context) error { return context.DeadlineExceeded }, wantStatus: 503, wantSubstr: `"DB_DOWN"`},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			app := fiber.New()
-			app.Get("/health", NewHealthHandler(tc.db, tc.redis, logger))
+			app.Get("/health", NewHealthHandler(tc.db, logger))
 
 			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/health", nil))
 			if err != nil {
@@ -178,45 +138,11 @@ func TestNewHealthHandler(t *testing.T) {
 	}
 }
 
-func TestSwaggerToggle(t *testing.T) {
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	ok := func(context.Context) error { return nil }
-	authSvc := service.NewAuthService(nil, nil, service.AuthConfig{})
-
-	appDisabled := fiber.New()
-	Register(appDisabled, authSvc, nil, nil, NewHealthHandler(ok, ok, logger), "secret", "mentora", false)
-	resp, err := appDisabled.Test(httptest.NewRequest(http.MethodGet, "/swagger/index.html", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("disabled swagger status = %d, want 404", resp.StatusCode)
-	}
-
-	appEnabled := fiber.New()
-	Register(appEnabled, authSvc, nil, nil, NewHealthHandler(ok, ok, logger), "secret", "mentora", true)
-	resp2, err := appEnabled.Test(httptest.NewRequest(http.MethodGet, "/swagger/index.html", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resp2.StatusCode != http.StatusOK {
-		t.Fatalf("enabled swagger status = %d, want 200", resp2.StatusCode)
-	}
-}
-
-func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
-	if err := helper.RegisterIntRange("quota", 1, service.MaxQuota); err != nil {
-		t.Fatal(err)
-	}
-
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+func TestAuthHTTPPipeline(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	users := newMemUsers()
 	tokens := newMemTokens()
-	mentors := &memMentors{
-		mentors: map[int]*model.Mentor{
-			1: {ID: 1, UserID: 99, Quota: 10, EnrolledCount: 6, Version: 1, IsActive: true},
-		},
-	}
 	secret := "test-jwt-secret-key-at-least-32-chars"
 	issuer := "mentora"
 
@@ -226,15 +152,10 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 		AccessTTLMinutes: 15,
 		RefreshTTLDays:   7,
 	})
-	mentorSvc := service.NewMentorService(mentors)
-	perms := helper.NewPermissionSet(map[string]map[string]bool{
-		"mentor":  {"quota:update-own": true},
-		"peserta": {"mentor:read": true},
-	})
 
 	app := config.NewApp(logger, "*")
 	ok := func(context.Context) error { return nil }
-	Register(app, authSvc, mentorSvc, middleware.RequirePermission(perms, "quota:update-own"), NewHealthHandler(ok, ok, logger), secret, issuer, false)
+	Register(app, authSvc, NewHealthHandler(ok, logger), secret, issuer)
 
 	doReq := func(method, path, body, bearer string) (*http.Response, []byte) {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
@@ -251,7 +172,7 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 		return resp, raw
 	}
 
-	// Register ignoring foreign role field -> role stays peserta
+	// Register dengan field role asing -> tetap peserta
 	resp, raw := doReq(http.MethodPost, "/api/v1/auth/register",
 		`{"name":"Aufaa","email":"aufaa@example.com","password":"Rahasia123","role":"admin"}`, "")
 	if resp.StatusCode != http.StatusCreated {
@@ -264,21 +185,38 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 		t.Fatal("CORS must not allow wildcard *")
 	}
 
-	// Duplicate email -> 409 EMAIL_TAKEN with request_id
+	// Email ganda -> 409 EMAIL_TAKEN + request_id, dan log mencatat status 409
+	logs.Reset()
 	resp, raw = doReq(http.MethodPost, "/api/v1/auth/register",
 		`{"name":"Aufaa","email":"aufaa@example.com","password":"Rahasia123"}`, "")
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), `"EMAIL_TAKEN"`) || !strings.Contains(string(raw), `"request_id"`) {
 		t.Fatalf("dup register = %d (%s)", resp.StatusCode, raw)
 	}
+	if !strings.Contains(logs.String(), `"status":409`) {
+		t.Fatalf("request log should record status 409, got %s", logs.String())
+	}
 
-	// Validation failure -> 422 VALIDATION_FAILED with fields
+	// Validasi gagal -> 422 + fields
 	resp, raw = doReq(http.MethodPost, "/api/v1/auth/register",
 		`{"name":"ab","email":"bad","password":"weak"}`, "")
 	if resp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(raw), `"VALIDATION_FAILED"`) || !strings.Contains(string(raw), `"fields"`) {
 		t.Fatalf("validation = %d (%s)", resp.StatusCode, raw)
 	}
 
-	// Login valid -> 200 + tokens
+	// Password lebih dari 72 byte -> 422, bukan 500
+	resp, raw = doReq(http.MethodPost, "/api/v1/auth/register",
+		`{"name":"Panjang","email":"panjang@example.com","password":"Aa1`+strings.Repeat("x", 80)+`"}`, "")
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("long password = %d, want 422 (%s)", resp.StatusCode, raw)
+	}
+
+	// JSON rusak -> 400 INVALID_JSON
+	resp, raw = doReq(http.MethodPost, "/api/v1/auth/register", `{"name":`, "")
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), `"INVALID_JSON"`) {
+		t.Fatalf("invalid json = %d (%s)", resp.StatusCode, raw)
+	}
+
+	// Login valid -> 200 + token
 	resp, raw = doReq(http.MethodPost, "/api/v1/auth/login",
 		`{"email":"aufaa@example.com","password":"Rahasia123"}`, "")
 	if resp.StatusCode != http.StatusOK {
@@ -287,9 +225,11 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 	var loginOut struct {
 		Data model.AuthTokens `json:"data"`
 	}
-	_ = json.Unmarshal(raw, &loginOut)
+	if err := json.Unmarshal(raw, &loginOut); err != nil {
+		t.Fatal(err)
+	}
 
-	// GET /auth/me valid -> 200; missing header -> 401; expired -> 401 TOKEN_EXPIRED
+	// GET /auth/me: valid -> 200; tanpa header -> 401; kedaluwarsa -> TOKEN_EXPIRED
 	resp, _ = doReq(http.MethodGet, "/api/v1/auth/me", "", loginOut.Data.AccessToken)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("me valid = %d, want 200", resp.StatusCode)
@@ -299,7 +239,7 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 		t.Fatalf("me no auth = %d, want 401", resp.StatusCode)
 	}
 
-	expTok, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, helper.Claims{
+	expTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, helper.Claims{
 		UserID: 1,
 		Role:   "peserta",
 		RegisteredClaims: jwt.RegisteredClaims{
@@ -308,45 +248,15 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-1 * time.Minute)),
 		},
 	}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp, raw = doReq(http.MethodGet, "/api/v1/auth/me", "", expTok)
 	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(resp.Header.Get("WWW-Authenticate"), "TOKEN_EXPIRED") || !strings.Contains(string(raw), `"TOKEN_EXPIRED"`) {
 		t.Fatalf("expired me = %d hdr=%q body=%s", resp.StatusCode, resp.Header.Get("WWW-Authenticate"), raw)
 	}
 
-	// Quota HTTP contract checks (RBAC + validation + owner + optimistic lock)
-	mentorTok, _ := helper.GenerateAccessToken(99, "mentor", secret, issuer, 15)
-	otherMentorTok, _ := helper.GenerateAccessToken(100, "mentor", secret, issuer, 15)
-
-	resp, raw = doReq(http.MethodPatch, "/api/v1/mentors/1/quota", `{"quota":8,"version":1}`, loginOut.Data.AccessToken)
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), `"FORBIDDEN"`) {
-		t.Fatalf("peserta quota = %d (%s)", resp.StatusCode, raw)
-	}
-	resp, raw = doReq(http.MethodPatch, "/api/v1/mentors/1/quota", `{"quota":8,"version":1}`, otherMentorTok)
-	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), `"NOT_OWNER"`) {
-		t.Fatalf("other mentor quota = %d (%s)", resp.StatusCode, raw)
-	}
-	resp, raw = doReq(http.MethodPatch, "/api/v1/mentors/1/quota", `{"quota":5.5,"version":1}`, mentorTok)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), `"INVALID_JSON"`) {
-		t.Fatalf("float quota = %d (%s)", resp.StatusCode, raw)
-	}
-	resp, raw = doReq(http.MethodPatch, "/api/v1/mentors/1/quota", `{"quota":11,"version":1}`, mentorTok)
-	if resp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(raw), `"VALIDATION_FAILED"`) {
-		t.Fatalf("above max quota = %d (%s)", resp.StatusCode, raw)
-	}
-	resp, raw = doReq(http.MethodPatch, "/api/v1/mentors/1/quota", `{"quota":4,"version":1}`, mentorTok)
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), `"QUOTA_BELOW_CURRENT"`) {
-		t.Fatalf("below enrolled = %d (%s)", resp.StatusCode, raw)
-	}
-	resp, raw = doReq(http.MethodPatch, "/api/v1/mentors/1/quota", `{"quota":7,"version":1}`, mentorTok)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"version":2`) {
-		t.Fatalf("valid quota = %d (%s)", resp.StatusCode, raw)
-	}
-	resp, raw = doReq(http.MethodPatch, "/api/v1/mentors/1/quota", `{"quota":8,"version":1}`, mentorTok)
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), `"VERSION_CONFLICT"`) {
-		t.Fatalf("stale version = %d (%s)", resp.StatusCode, raw)
-	}
-
-	// Refresh rotation & logout revocation
+	// Rotasi refresh token dan pencabutan lewat logout
 	resp, raw = doReq(http.MethodPost, "/api/v1/auth/refresh",
 		`{"refresh_token":"`+loginOut.Data.RefreshToken+`"}`, "")
 	if resp.StatusCode != http.StatusOK {
@@ -355,7 +265,9 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 	var rotOut struct {
 		Data model.AuthTokens `json:"data"`
 	}
-	_ = json.Unmarshal(raw, &rotOut)
+	if err := json.Unmarshal(raw, &rotOut); err != nil {
+		t.Fatal(err)
+	}
 
 	resp, _ = doReq(http.MethodPost, "/api/v1/auth/refresh",
 		`{"refresh_token":"`+loginOut.Data.RefreshToken+`"}`, "")
@@ -375,12 +287,12 @@ func TestAuthAndQuotaHTTPPipeline(t *testing.T) {
 		t.Fatalf("refresh after logout = %d, want 401", resp.StatusCode)
 	}
 
-	// Rate limit 6th failed login -> 429 + Retry-After
-	for i := 1; i <= 4; i++ {
+	// Sudah 1 login di atas; 4 lagi masih 401, yang ke-6 -> 429 + Retry-After
+	for i := 2; i <= 5; i++ {
 		resp, _ = doReq(http.MethodPost, "/api/v1/auth/login",
 			`{"email":"missing@example.com","password":"Salah1234"}`, "")
 		if resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("login attempt %d = %d, want 401", i+1, resp.StatusCode)
+			t.Fatalf("login attempt %d = %d, want 401", i, resp.StatusCode)
 		}
 	}
 	resp, raw = doReq(http.MethodPost, "/api/v1/auth/login",

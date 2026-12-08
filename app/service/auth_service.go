@@ -78,7 +78,10 @@ func (s *AuthService) Login(ctx context.Context, req model.LoginRequest) (*model
 		return nil, err
 	}
 
-	if !u.IsActive || !helper.VerifyPassword(u.PasswordHash, req.Password) {
+	// Password selalu diverifikasi dulu agar akun nonaktif tidak bisa dibedakan
+	// dari waktu respons.
+	passwordOK := helper.VerifyPassword(u.PasswordHash, req.Password)
+	if !passwordOK || !u.IsActive {
 		return nil, helper.NewError(fiber.StatusUnauthorized, "INVALID_CREDENTIALS", "email atau kata sandi salah")
 	}
 
@@ -103,7 +106,7 @@ func (s *AuthService) Refresh(ctx context.Context, req model.RefreshRequest) (*m
 		return nil, err
 	}
 	if !u.IsActive {
-		return nil, helper.NewError(fiber.StatusUnauthorized, "INVALID_REFRESH_TOKEN", "akun tidak aktif")
+		return nil, helper.NewError(fiber.StatusUnauthorized, "INVALID_REFRESH_TOKEN", "refresh token tidak valid atau kedaluwarsa")
 	}
 
 	return s.issueTokens(ctx, u)
@@ -155,16 +158,6 @@ func (s *AuthService) issueTokens(ctx context.Context, u *model.User) (*model.Au
 	}, nil
 }
 
-// @Summary     Registrasi peserta
-// @Tags        auth
-// @Accept      json
-// @Produce     json
-// @Param       body body model.RegisterRequest true "Data registrasi peserta"
-// @Success     201 {object} model.SuccessResponse
-// @Failure     400 {object} model.ErrorResponse
-// @Failure     409 {object} model.ErrorResponse
-// @Failure     422 {object} model.ErrorResponse
-// @Router      /auth/register [post]
 func (s *AuthService) RegisterHandler(c *fiber.Ctx) error {
 	var req model.RegisterRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -177,16 +170,6 @@ func (s *AuthService) RegisterHandler(c *fiber.Ctx) error {
 	return helper.Success(c, fiber.StatusCreated, "registrasi berhasil", u)
 }
 
-// @Summary     Login pengguna
-// @Tags        auth
-// @Accept      json
-// @Produce     json
-// @Param       body body model.LoginRequest true "Kredensial login"
-// @Success     200 {object} model.SuccessResponse
-// @Failure     400 {object} model.ErrorResponse
-// @Failure     401 {object} model.ErrorResponse
-// @Failure     429 {object} model.ErrorResponse
-// @Router      /auth/login [post]
 func (s *AuthService) LoginHandler(c *fiber.Ctx) error {
 	var req model.LoginRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -199,14 +182,6 @@ func (s *AuthService) LoginHandler(c *fiber.Ctx) error {
 	return helper.Success(c, fiber.StatusOK, "login berhasil", tokens)
 }
 
-// @Summary     Rotasi refresh token
-// @Tags        auth
-// @Accept      json
-// @Produce     json
-// @Param       body body model.RefreshRequest true "Refresh token"
-// @Success     200 {object} model.SuccessResponse
-// @Failure     401 {object} model.ErrorResponse
-// @Router      /auth/refresh [post]
 func (s *AuthService) RefreshHandler(c *fiber.Ctx) error {
 	var req model.RefreshRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -219,14 +194,6 @@ func (s *AuthService) RefreshHandler(c *fiber.Ctx) error {
 	return helper.Success(c, fiber.StatusOK, "token diperbarui", tokens)
 }
 
-// @Summary     Logout pengguna
-// @Tags        auth
-// @Security    BearerAuth
-// @Accept      json
-// @Param       body body model.LogoutRequest true "Refresh token untuk dicabut"
-// @Success     204
-// @Failure     401 {object} model.ErrorResponse
-// @Router      /auth/logout [post]
 func (s *AuthService) LogoutHandler(c *fiber.Ctx) error {
 	var req model.LogoutRequest
 	if err := helper.ParseAndValidate(c, &req); err != nil {
@@ -238,13 +205,6 @@ func (s *AuthService) LogoutHandler(c *fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
-// @Summary     Profil pengguna saat ini
-// @Tags        auth
-// @Security    BearerAuth
-// @Produce     json
-// @Success     200 {object} model.SuccessResponse
-// @Failure     401 {object} model.ErrorResponse
-// @Router      /auth/me [get]
 func (s *AuthService) MeHandler(c *fiber.Ctx) error {
 	u, err := s.Me(c.UserContext(), helper.GetUserID(c))
 	if err != nil {

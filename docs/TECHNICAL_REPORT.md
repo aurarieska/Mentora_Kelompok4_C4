@@ -2,13 +2,13 @@
 
 ## BAB I — PENDAHULUAN
 
-Mentora menyediakan REST API pemilihan mentor lomba dan mengelola kategori, kuota mentor, alokasi peserta, dan pemberitahuan hasil pendaftaran. Masalah utama adalah mempertahankan batas kuota saat request bersamaan, memberi alternatif bila mentor pilihan penuh, dan menjaga hasil pendaftaran ketika pengiriman email tertunda.
+Saat peserta mendaftar hampir bersamaan, jumlah pendaftar tidak boleh melebihi kuota mentor. Mentora menyimpan pendaftaran dan event notifikasi dalam satu transaksi. Jika mentor pilihan penuh, sistem mencari slot pada mentor aktif lain di kategori yang sama.
 
-Tujuan audit ini adalah memeriksa backend Push 1–12 terhadap SRS, menguji ulang kasus yang berisiko, dan mencatat langkah deployment dan verifikasi yang dapat diulang. Cakupan meliputi API, PostgreSQL, Redis, worker, Docker, migrasi, dan pengujian. Pengujian memakai database sementara. Aplikasi mengirim melalui LogMailer dalam lingkungan ini.
+Laporan ini mencatat cara kerja backend Push 1–12, hasil pengujian, dan langkah menjalankannya secara lokal.
 
 ## BAB II — ANALISIS KEBUTUHAN SISTEM
 
-Peserta memilih kategori dan mentor, mendaftar satu kali per kategori, melihat enrollment sendiri, serta membaca notifikasi sendiri. Mentor melihat profil dan daftar peserta bimbingannya, mengubah kuota dengan versi, dan membaca notifikasi sendiri. Admin mengelola kategori dan akun mentor, serta membaca atau mengekspor enrollment.
+Peserta memilih kategori dan mentor, mendaftar satu kali per kategori, melihat enrollment sendiri, serta membaca notifikasi sendiri. Mentor melihat profil dan daftar peserta bimbingannya, mengubah kuota dengan versi, dan membaca notifikasi sendiri. Admin mengelola kategori dan akun mentor, serta melihat seluruh pendaftaran.
 
 | Permission | Admin | Mentor | Peserta |
 |---|---|---|---|
@@ -224,7 +224,7 @@ Nilai kolom berasal dari katalog PostgreSQL hasil migrasi 001–010. Nilai ekspr
 | 009 | Rekonsiliasi struktur dan referensi historis |
 | 010 | Schema kanonis outbox dan notifications serta resolusi aman data lama |
 
-Pada volume kosong, entrypoint PostgreSQL menjalankan skrip yang dipasang melalui `/docker-entrypoint-initdb.d`. Untuk upgrade, buat backup dan periksa riwayat migrasi pada salinan. Jalankan 010 langsung setelah 008 pada database legacy atau setelah 009 jika 009 pernah berhasil dijalankan. Compose menjalankan skrip inisialisasi ketika volume database baru dibuat. Upgrade volume existing dijalankan terpisah dengan `psql -X -v ON_ERROR_STOP=1`. Validasi hasil meliputi referensi event, jumlah baris dan metadata historis, serta operasi insert dan claim. Kandidat pencocokan ambigu atau notifikasi yatim menyebabkan kegagalan transaksional. Operator harus menyelesaikan relasi berdasarkan bukti data sebelum mencoba kembali. Audit menguji lima keadaan tersebut memakai fixture PostgreSQL.
+Pada volume kosong, entrypoint PostgreSQL menjalankan skrip yang dipasang melalui `/docker-entrypoint-initdb.d`. Untuk upgrade, buat backup dan periksa riwayat migrasi pada salinan. Jalankan 010 langsung setelah 008 pada database legacy atau setelah 009 jika 009 pernah berhasil dijalankan. Upgrade volume existing dijalankan terpisah dengan `psql -X -v ON_ERROR_STOP=1`. Validasi hasil meliputi referensi event, jumlah baris dan metadata historis, serta operasi insert dan claim. Kandidat pencocokan ambigu atau notifikasi yatim menyebabkan kegagalan transaksional. Operator harus menyelesaikan relasi berdasarkan bukti data sebelum mencoba kembali. Audit menguji lima keadaan tersebut memakai fixture PostgreSQL.
 
 ## BAB V — IMPLEMENTASI DAN ALUR BISNIS
 
@@ -373,35 +373,1262 @@ flowchart LR
 
 ## BAB VI — DOKUMENTASI API
 
-| No | Method | Endpoint | Permission | Deskripsi | HTTP status |
-|---:|---|---|---|---|---:|
-| 1 | GET | `/api/v1/health` | Publik | Status PostgreSQL dan Redis | 200, 503 |
-| 2 | POST | `/api/v1/auth/register` | Publik | Registrasi peserta | 201, 409, 422, 400 |
-| 3 | POST | `/api/v1/auth/login` | Publik | Terbitkan pasangan token | 200, 401, 429, 422, 400 |
-| 4 | POST | `/api/v1/auth/refresh` | Publik | Rotasi refresh token | 200, 401, 422, 400 |
-| 5 | POST | `/api/v1/auth/logout` | Akun terautentikasi | Cabut refresh token milik sendiri | 204, 401, 422, 400 |
-| 6 | GET | `/api/v1/auth/me` | Akun terautentikasi | Profil pengguna login | 200, 401 |
-| 7 | GET | `/api/v1/categories` | mentor:read | Daftar kategori | 200 |
-| 8 | GET | `/api/v1/categories/:id` | mentor:read | Detail kategori | 200, 404 |
-| 9 | POST | `/api/v1/categories` | category:manage | Tambah kategori lomba | 201, 409, 422, 400 |
-| 10 | PUT | `/api/v1/categories/:id` | category:manage | Perbarui kategori | 200, 404, 409, 422, 400 |
-| 11 | DELETE | `/api/v1/categories/:id` | category:manage | Hapus kategori | 204, 409, 404 |
-| 12 | GET | `/api/v1/categories/:id/mentors` | mentor:read | Temukan mentor aktif pada kategori | 200, 404, 406, 400, 422 |
-| 13 | GET | `/api/v1/mentors/me` | quota:update-own | Profil mentor sendiri | 200, 404 |
-| 14 | GET | `/api/v1/mentors/:id` | mentor:read | Detail mentor aktif | 200, 404 |
-| 15 | PATCH | `/api/v1/mentors/:id/quota` | quota:update-own | Ubah kuota dengan optimistic locking | 200, 409, 403, 404, 422, 400 |
-| 16 | GET | `/api/v1/mentors/:id/mentees` | enrollment:read-mentees | Daftar peserta bimbingan sendiri | 200, 403, 404 |
-| 17 | POST | `/api/v1/admin/mentors` | mentor:manage | Buat akun pengguna dan mentor | 201, 404, 409, 422, 400 |
-| 18 | GET | `/api/v1/admin/mentors` | mentor:manage | Daftar mentor untuk admin | 200, 400, 422 |
-| 19 | PATCH | `/api/v1/admin/mentors/:id` | mentor:manage | Perbarui atribut nonkuota | 200, 409, 404, 422, 400 |
-| 20 | DELETE | `/api/v1/admin/mentors/:id` | mentor:manage | Hapus mentor dan akun terkait | 204, 409, 404 |
-| 21 | POST | `/api/v1/enrollments` | enrollment:create | Pilih mentor pada kategori | 201, 409, 404, 422, 400 |
-| 22 | GET | `/api/v1/enrollments/mine` | enrollment:read-own | Daftar enrollment sendiri | 200 |
-| 23 | GET | `/api/v1/admin/enrollments` | enrollment:read-all | Daftar enrollment untuk admin | 200, 400, 422 |
-| 24 | GET | `/api/v1/notifications/mine` | notification:read-own | Daftar notifikasi sendiri | 200, 400, 422 |
-| 25 | GET | `/swagger/*` | Publik | Swagger UI dan spesifikasi OpenAPI 2 | 200, 404 |
+API berjalan di `http://localhost:8080/api/v1` lewat Docker. Login lewat `POST /api/v1/auth/login`, lalu pakai access token pada header `Authorization: Bearer <access-token>` untuk rute privat. Default masa berlaku access token 15 menit dan refresh token 7 hari.
 
-Daftar tersebut merangkum respon khusus endpoint. Autentikasi, izin, payload, contoh request dan response, serta daftar error per endpoint tersedia di [Dokumentasi API](API_DOCUMENTATION.md). Swagger Push 9 mencakup operasi auth dan health. Spesifikasi tersedia pada [OpenAPI JSON](swagger.json).
+Kirim body dengan `Content-Type: application/json`. Respons sukses berisi `success` dan `data` jika ada. Gunakan `Accept: application/json` untuk respons JSON. Respons galat memuat `code`, `message`, dan `request_id`. Galat validasi 422 juga memuat `fields`. Cari `X-Request-ID` untuk mencocokkan permintaan dengan log. Batas body 1 MiB, dengan respons `413 PAYLOAD_TOO_LARGE` bila terlampaui.
+
+Untuk daftar berhalaman, pakai `meta.next_cursor` bersama filter dan urutan yang sama. Cursor `null` berarti halaman terakhir. Pada ekspor CSV, ambil cursor dari header `X-Next-Cursor`.
+
+Contoh di bawah memakai ID dan data contoh. Isi token sesuai akun yang dipakai dan ganti ID dengan hasil dari API.
+
+```powershell
+$base = 'http://localhost:8080'
+$categoryId = 1
+$mentorId = 7
+$accessToken = '<access-token-peserta>'
+$mentorToken = '<access-token-mentor>'
+$adminToken = '<access-token-admin>'
+$refreshToken = '<refresh-token>'
+$passwordDemo = Read-Host 'Password akun uji'
+```
+
+### Daftar endpoint
+
+| No | Method | Endpoint | Role atau permission | Deskripsi | Status sukses |
+|---:|---|---|---|---|---:|
+| 1 | GET | `/api/v1/health` | Publik | Status PostgreSQL dan Redis | 200 |
+| 2 | POST | `/api/v1/auth/register` | Publik | Registrasi peserta | 201 |
+| 3 | POST | `/api/v1/auth/login` | Publik | Terbitkan pasangan token | 200 |
+| 4 | POST | `/api/v1/auth/refresh` | Publik | Rotasi refresh token | 200 |
+| 5 | POST | `/api/v1/auth/logout` | Akun terautentikasi | Cabut refresh token milik sendiri | 204 |
+| 6 | GET | `/api/v1/auth/me` | Akun terautentikasi | Profil pengguna login | 200 |
+| 7 | GET | `/api/v1/categories` | mentor:read | Daftar kategori | 200 |
+| 8 | GET | `/api/v1/categories/:id` | mentor:read | Detail kategori | 200 |
+| 9 | POST | `/api/v1/categories` | category:manage | Tambah kategori lomba | 201 |
+| 10 | PUT | `/api/v1/categories/:id` | category:manage | Perbarui kategori | 200 |
+| 11 | DELETE | `/api/v1/categories/:id` | category:manage | Hapus kategori | 204 |
+| 12 | GET | `/api/v1/categories/:id/mentors` | mentor:read | Temukan mentor aktif pada kategori | 200 |
+| 13 | GET | `/api/v1/mentors/me` | quota:update-own | Profil mentor sendiri | 200 |
+| 14 | GET | `/api/v1/mentors/:id` | mentor:read | Detail mentor aktif | 200 |
+| 15 | PATCH | `/api/v1/mentors/:id/quota` | quota:update-own | Ubah kuota dengan optimistic locking | 200 |
+| 16 | GET | `/api/v1/mentors/:id/mentees` | enrollment:read-mentees | Daftar peserta bimbingan sendiri | 200 |
+| 17 | POST | `/api/v1/admin/mentors` | mentor:manage | Buat akun pengguna dan mentor | 201 |
+| 18 | GET | `/api/v1/admin/mentors` | mentor:manage | Daftar mentor untuk admin | 200 |
+| 19 | PATCH | `/api/v1/admin/mentors/:id` | mentor:manage | Perbarui atribut nonkuota | 200 |
+| 20 | DELETE | `/api/v1/admin/mentors/:id` | mentor:manage | Hapus mentor dan akun terkait | 204 |
+| 21 | POST | `/api/v1/enrollments` | enrollment:create | Pilih mentor pada kategori | 201 |
+| 22 | GET | `/api/v1/enrollments/mine` | enrollment:read-own | Daftar enrollment sendiri | 200 |
+| 23 | GET | `/api/v1/admin/enrollments` | enrollment:read-all | Daftar enrollment untuk admin | 200 |
+| 24 | GET | `/api/v1/notifications/mine` | notification:read-own | Daftar notifikasi sendiri | 200 |
+| 25 | GET | `/swagger/*` | Publik | Swagger UI dan spesifikasi OpenAPI 2 | 200 |
+
+### Health
+
+#### Status PostgreSQL dan Redis
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/health` |
+| Akses | Publik |
+| Status sukses | **200** |
+
+PostgreSQL diperiksa sebelum Redis. Kegagalan PostgreSQL menghentikan pemeriksaan Redis.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/health" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": {
+    "db": "ok",
+    "redis": "ok"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 503 | `DB_DOWN` |
+| 503 | `REDIS_DOWN` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestHealth_Integration dan Compose`. [handler](../app/service/health_service.go).
+
+### Autentikasi
+
+#### Registrasi peserta
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `POST /api/v1/auth/register` |
+| Akses | Publik |
+| Body | `application/json` |
+| Status sukses | **201** |
+
+Nama 3–100 karakter, email valid maksimal 100, password minimal 8 karakter dengan huruf besar, huruf kecil dan angka, maksimal 72 byte. Email dinormalisasi. Field role diabaikan, role tersimpan peserta.
+
+**Body JSON**
+
+```json
+{
+  "name": "Peserta Demo",
+  "email": "peserta@example.test",
+  "password": "<password>"
+}
+```
+
+```powershell
+$body = @{ name='Peserta Demo'; email='peserta@example.test'; password=$passwordDemo } | ConvertTo-Json -Compress
+$body | curl.exe -i -X POST "$base/api/v1/auth/register" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "registrasi berhasil",
+  "data": {
+    "id": 12,
+    "name": "Peserta Demo",
+    "email": "peserta@example.test",
+    "role": "peserta",
+    "is_active": true,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 409 | `EMAIL_TAKEN` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestRegister_IgnoresRoleField dan TestRegister_DuplicateEmail`. [handler](../app/service/auth_service.go).
+
+#### Terbitkan pasangan token
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `POST /api/v1/auth/login` |
+| Akses | Publik |
+| Body | `application/json` |
+| Status sukses | **200** |
+
+Email valid maksimal 100 dan password wajib. Lima percobaan per IP per menit. Respons 429 memuat Retry-After. Akun hilang, nonaktif, dan password salah memakai pesan yang sama.
+
+**Body JSON**
+
+```json
+{
+  "email": "peserta@example.test",
+  "password": "<password>"
+}
+```
+
+```powershell
+$body = @{ email='peserta@example.test'; password=$passwordDemo } | ConvertTo-Json -Compress
+$body | curl.exe -i -X POST "$base/api/v1/auth/login" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "login berhasil",
+  "data": {
+    "access_token": "<access-token>",
+    "refresh_token": "<refresh-token>",
+    "token_type": "Bearer",
+    "expires_in": 900
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `INVALID_CREDENTIALS` |
+| 429 | `TOO_MANY_REQUESTS` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestLogin_RateLimit, TestLogin_WrongPassword_SameTiming dan Compose`. [handler](../app/service/auth_service.go).
+
+#### Rotasi refresh token
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `POST /api/v1/auth/refresh` |
+| Akses | Publik |
+| Body | `application/json` |
+| Status sukses | **200** |
+
+Refresh token wajib. Token aktif lama dicabut dan pasangan baru diterbitkan. Gunakan token baru pada permintaan berikutnya.
+
+**Body JSON**
+
+```json
+{
+  "refresh_token": "<refresh-token>"
+}
+```
+
+```powershell
+$body = @{ refresh_token=$refreshToken } | ConvertTo-Json -Compress
+$body | curl.exe -i -X POST "$base/api/v1/auth/refresh" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "token diperbarui",
+  "data": {
+    "access_token": "<access-token>",
+    "refresh_token": "<refresh-token>",
+    "token_type": "Bearer",
+    "expires_in": 900
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `INVALID_REFRESH_TOKEN` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestRefresh_Rotation`. [handler](../app/service/auth_service.go).
+
+#### Cabut refresh token milik sendiri
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `POST /api/v1/auth/logout` |
+| Akses | Admin, mentor, peserta |
+| Kepemilikan | Refresh token harus milik subjek JWT. |
+| Body | `application/json` |
+| Status sukses | **204** |
+
+Refresh token wajib dan harus milik subjek access token. Access token tetap berlaku sampai masa berlakunya berakhir.
+
+**Body JSON**
+
+```json
+{
+  "refresh_token": "<refresh-token>"
+}
+```
+
+```powershell
+$body = @{ refresh_token=$refreshToken } | ConvertTo-Json -Compress
+$body | curl.exe -i -X POST "$base/api/v1/auth/logout" -H "Authorization: Bearer $accessToken" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+HTTP 204, tanpa body.
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 401 | `INVALID_REFRESH_TOKEN` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestLogout_RevokesToken`. [handler](../app/service/auth_service.go).
+
+#### Profil pengguna login
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/auth/me` |
+| Akses | Admin, mentor, peserta |
+| Kepemilikan | Data terbatas pada subjek JWT. |
+| Status sukses | **200** |
+
+Profil dibaca dari subjek JWT. Hash password dikecualikan dari JSON.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/auth/me" -H "Authorization: Bearer $accessToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": 12,
+    "name": "Peserta Demo",
+    "email": "peserta@example.test",
+    "role": "peserta",
+    "is_active": true,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/auth-me`. [handler](../app/service/auth_service.go).
+
+### Kategori
+
+#### Daftar kategori
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/categories` |
+| Akses | Admin, peserta dengan `mentor:read` |
+| Status sukses | **200** |
+
+Daftar JSON tanpa cursor.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/categories" -H "Authorization: Bearer $accessToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 1,
+      "name": "Robotika",
+      "description": "Kategori lomba",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestCategory_CRUDAndRBAC dan Compose`. [handler](../app/service/category_service.go).
+
+#### Detail kategori
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/categories/:id` |
+| Akses | Admin, peserta dengan `mentor:read` |
+| Parameter path | ID kategori positif |
+| Status sukses | **200** |
+
+ID tidak valid atau baris tidak ditemukan menghasilkan 404.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/categories/$categoryId" -H "Authorization: Bearer $accessToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": 1,
+    "name": "Robotika",
+    "description": "Kategori lomba",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 404 | `CATEGORY_NOT_FOUND` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/category-detail`. [handler](../app/service/category_service.go).
+
+#### Tambah kategori lomba
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `POST /api/v1/categories` |
+| Akses | Admin dengan `category:manage` |
+| Body | `application/json` |
+| Status sukses | **201** |
+
+Nama wajib 3–100 karakter dan unik tanpa membedakan huruf besar dan kecil. Deskripsi opsional maksimal 1.000 karakter.
+
+**Body JSON**
+
+```json
+{
+  "name": "Robotika",
+  "description": "Kategori lomba"
+}
+```
+
+```powershell
+$body = @{ name='Robotika'; description='Kategori lomba' } | ConvertTo-Json -Compress
+$body | curl.exe -i -X POST "$base/api/v1/categories" -H "Authorization: Bearer $adminToken" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "kategori dibuat",
+  "data": {
+    "id": 1,
+    "name": "Robotika",
+    "description": "Kategori lomba",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 409 | `CATEGORY_NAME_TAKEN` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestCategory_CRUDAndRBAC dan Compose`. [handler](../app/service/category_service.go).
+
+#### Perbarui kategori
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `PUT /api/v1/categories/:id` |
+| Akses | Admin dengan `category:manage` |
+| Parameter path | ID kategori positif |
+| Body | `application/json` |
+| Status sukses | **200** |
+
+Nama wajib 3–100 karakter. Deskripsi maksimal 1.000 karakter dan menjadi string kosong bila dihilangkan.
+
+**Body JSON**
+
+```json
+{
+  "name": "Robotika",
+  "description": "Kategori lomba"
+}
+```
+
+```powershell
+$body = @{ name='Robotika'; description='Kategori lomba' } | ConvertTo-Json -Compress
+$body | curl.exe -i -X PUT "$base/api/v1/categories/$categoryId" -H "Authorization: Bearer $adminToken" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "kategori diperbarui",
+  "data": {
+    "id": 1,
+    "name": "Robotika",
+    "description": "Kategori lomba",
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 404 | `CATEGORY_NOT_FOUND` |
+| 409 | `CATEGORY_NAME_TAKEN` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestCategory_CRUDAndRBAC`. [handler](../app/service/category_service.go).
+
+#### Hapus kategori
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `DELETE /api/v1/categories/:id` |
+| Akses | Admin dengan `category:manage` |
+| Parameter path | ID kategori positif |
+| Status sukses | **204** |
+
+Relasi yang masih menggunakan kategori mencegah penghapusan.
+
+```powershell
+curl.exe -i -X DELETE "$base/api/v1/categories/$categoryId" -H "Authorization: Bearer $adminToken" -H "Accept: application/json"
+```
+
+HTTP 204, tanpa body.
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 409 | `CATEGORY_IN_USE` |
+| 404 | `CATEGORY_NOT_FOUND` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestCategory_CRUDAndRBAC`. [handler](../app/service/category_service.go).
+
+#### Temukan mentor aktif pada kategori
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/categories/:id/mentors` |
+| Akses | Admin, peserta dengan `mentor:read` |
+| Parameter path | ID kategori positif |
+| Parameter query | limit (10 default, maksimum 100), cursor |
+| Header `Accept` | `application/json` atau `text/csv` |
+| Status sukses | **200** |
+
+JSON atau CSV melalui Accept. Urutan created_at DESC, id DESC. CSV menyertakan filename dan X-Next-Cursor jika ada, serta memberi awalan apostrof pada sel yang diawali =, +, -, atau @.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/categories/$categoryId/mentors?limit=2" -H "Authorization: Bearer $accessToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 7,
+      "name": "Mentor Demo",
+      "bio": "Pembimbing",
+      "quota": 10,
+      "enrolled_count": 1,
+      "remaining_quota": 9
+    }
+  ],
+  "meta": {
+    "limit": 10,
+    "next_cursor": null,
+    "has_more": false
+  }
+}
+```
+
+Varian CSV mengembalikan HTTP 200, `Content-Type: text/csv; charset=utf-8`, dan `Content-Disposition: attachment; filename=mentors-category-1.csv` untuk kategori 1.
+
+```powershell
+curl.exe -i "$base/api/v1/categories/$categoryId/mentors?limit=2" -H "Authorization: Bearer $accessToken" -H "Accept: text/csv"
+```
+
+```csv
+id,name,bio,quota,enrolled_count,remaining_quota
+7,Mentor Demo,Pembimbing,10,1,9
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 404 | `CATEGORY_NOT_FOUND` |
+| 406 | `NOT_ACCEPTABLE` |
+| 400 | `INVALID_JSON` |
+| 422 | `VALIDATION_FAILED` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestListByCategory_Cursor, TestListByCategory_CSV, TestListByCategory_CSVInjectionPrevented dan Compose`. [handler](../app/service/mentor_list_service.go).
+
+### Mentor
+
+#### Profil mentor sendiri
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/mentors/me` |
+| Akses | Mentor dengan `quota:update-own` |
+| Kepemilikan | Profil atau data mentor harus milik pengguna yang login. |
+| Status sukses | **200** |
+
+Identitas berasal dari JWT. Non-mentor mendapat 404 sesuai Push 4. Untuk mentor, permission quota:update-own tetap diperiksa.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/mentors/me" -H "Authorization: Bearer $mentorToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": 7,
+    "name": "Mentor Demo",
+    "category_id": 1,
+    "bio": "Pembimbing",
+    "quota": 10,
+    "enrolled_count": 1,
+    "remaining_quota": 9,
+    "user_id": 10,
+    "email": "mentor@example.test",
+    "version": 1,
+    "is_active": true
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 404 | `MENTOR_NOT_FOUND` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/mentor-me dan Compose`. [handler](../app/service/mentor_service.go).
+
+#### Detail mentor aktif
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/mentors/:id` |
+| Akses | Admin, peserta dengan `mentor:read` |
+| Parameter path | ID mentor positif |
+| Status sukses | **200** |
+
+Mentor nonaktif dianggap tidak ditemukan. Tidak perlu menjadi pemilik, tetapi permission mentor:read wajib.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/mentors/$mentorId" -H "Authorization: Bearer $accessToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": 7,
+    "name": "Mentor Demo",
+    "category_id": 1,
+    "bio": "Pembimbing",
+    "quota": 10,
+    "enrolled_count": 1,
+    "remaining_quota": 9
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 404 | `MENTOR_NOT_FOUND` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/mentor-detail`. [handler](../app/service/mentor_service.go).
+
+#### Ubah kuota dengan optimistic locking
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `PATCH /api/v1/mentors/:id/quota` |
+| Akses | Mentor dengan `quota:update-own` |
+| Kepemilikan | Profil atau data mentor harus milik pengguna yang login. |
+| Parameter path | ID mentor positif |
+| Body | `application/json` |
+| Status sukses | **200** |
+
+Hanya pemilik. Kuota bilangan bulat 1–10 dan minimal sebanyak peserta sekarang. Version wajib berupa integer positif. Versi lama gagal, sedangkan kuota yang sama tetap menaikkan versi.
+
+**Body JSON**
+
+```json
+{
+  "quota": 8,
+  "version": 1
+}
+```
+
+```powershell
+$body = @{ quota=8; version=1 } | ConvertTo-Json -Compress
+$body | curl.exe -i -X PATCH "$base/api/v1/mentors/$mentorId/quota" -H "Authorization: Bearer $mentorToken" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "kuota berhasil diperbarui",
+  "data": {
+    "id": 7,
+    "quota": 8,
+    "enrolled_count": 1,
+    "version": 2
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 409 | `VERSION_CONFLICT` |
+| 409 | `QUOTA_BELOW_CURRENT` |
+| 403 | `NOT_OWNER` |
+| 404 | `MENTOR_NOT_FOUND` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestUpdateQuota_* dan Compose`. [handler](../app/service/mentor_service.go).
+
+#### Daftar peserta bimbingan sendiri
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/mentors/:id/mentees` |
+| Akses | Mentor dengan `enrollment:read-mentees` |
+| Kepemilikan | Profil atau data mentor harus milik pengguna yang login. |
+| Parameter path | ID mentor positif |
+| Status sukses | **200** |
+
+Hanya pemilik. Data mencakup peserta yang akhirnya ditempatkan pada mentor itu, termasuk hasil pengalihan.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/mentors/$mentorId/mentees" -H "Authorization: Bearer $mentorToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "enrollment_id": 5,
+      "participant_id": 12,
+      "name": "Peserta Demo",
+      "email": "peserta@example.test",
+      "category_id": 1,
+      "redirected": false,
+      "enrolled_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 403 | `NOT_OWNER` |
+| 404 | `MENTOR_NOT_FOUND` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/mentees`. [handler](../app/service/mentor_mentees_service.go).
+
+### Admin Mentor
+
+#### Buat akun pengguna dan mentor
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `POST /api/v1/admin/mentors` |
+| Akses | Admin dengan `mentor:manage` |
+| Body | `application/json` |
+| Status sukses | **201** |
+
+Nama 3–100, email valid maksimal 100, category_id positif, bio opsional maksimal 500, password mengikuti aturan registrasi. Satu transaksi membuat role mentor dan kuota 10, peserta 0, versi 1.
+
+**Body JSON**
+
+```json
+{
+  "name": "Mentor Demo",
+  "email": "mentor@example.test",
+  "password": "<password>",
+  "category_id": 1,
+  "bio": "Pembimbing"
+}
+```
+
+```powershell
+$body = @{ name='Mentor Demo'; email='mentor@example.test'; password=$passwordDemo; category_id=$categoryId; bio='Pembimbing' } | ConvertTo-Json -Compress
+$body | curl.exe -i -X POST "$base/api/v1/admin/mentors" -H "Authorization: Bearer $adminToken" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "mentor dibuat",
+  "data": {
+    "id": 7,
+    "name": "Mentor Demo",
+    "category_id": 1,
+    "bio": "Pembimbing",
+    "quota": 10,
+    "enrolled_count": 0,
+    "remaining_quota": 10,
+    "user_id": 10,
+    "email": "mentor@example.test",
+    "version": 1,
+    "is_active": true,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 404 | `CATEGORY_NOT_FOUND` |
+| 409 | `EMAIL_TAKEN` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestCreateMentor_OneTransaction, component admin dan Compose`. [handler](../app/service/admin_mentor_service.go).
+
+#### Daftar mentor untuk admin
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/admin/mentors` |
+| Akses | Admin dengan `mentor:manage` |
+| Parameter query | category_id positif opsional, limit default 10 maksimum 100, cursor, sort=created_at\|name |
+| Status sukses | **200** |
+
+Mentor aktif dan nonaktif ditampilkan. Urutan default created_at DESC dan id DESC. Pilihan name memakai name ASC kemudian id ASC. Cursor dipakai kembali dengan filter dan sort yang sama.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/admin/mentors?limit=2&sort=name" -H "Authorization: Bearer $adminToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": {
+    "items": [
+      {
+        "id": 7,
+        "name": "Mentor Demo",
+        "category_id": 1,
+        "bio": "Pembimbing",
+        "quota": 10,
+        "enrolled_count": 1,
+        "remaining_quota": 9,
+        "user_id": 10,
+        "email": "mentor@example.test",
+        "version": 1,
+        "is_active": true,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      }
+    ]
+  },
+  "meta": {
+    "limit": 10,
+    "next_cursor": null,
+    "has_more": false
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 400 | `INVALID_JSON` |
+| 422 | `VALIDATION_FAILED` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/admin-mentor-list`. [handler](../app/service/admin_mentor_service.go).
+
+#### Perbarui atribut nonkuota
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `PATCH /api/v1/admin/mentors/:id` |
+| Akses | Admin dengan `mentor:manage` |
+| Parameter path | ID mentor positif |
+| Body | `application/json` |
+| Status sukses | **200** |
+
+Field opsional name 3–100, bio maksimal 500, category_id positif, is_active boolean. Perubahan kategori wajib lulus guard atomik enrolled_count=0. Field kuota, role, peserta, dan versi diabaikan.
+
+**Body JSON**
+
+```json
+{
+  "name": "Mentor Demo",
+  "bio": "Pembimbing",
+  "is_active": false
+}
+```
+
+```powershell
+$body = @{ name='Mentor Demo'; bio='Pembimbing'; is_active=$false } | ConvertTo-Json -Compress
+$body | curl.exe -i -X PATCH "$base/api/v1/admin/mentors/$mentorId" -H "Authorization: Bearer $adminToken" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "mentor diperbarui",
+  "data": {
+    "id": 7,
+    "name": "Mentor Demo",
+    "category_id": 1,
+    "bio": "Pembimbing",
+    "quota": 10,
+    "enrolled_count": 1,
+    "remaining_quota": 9,
+    "user_id": 10,
+    "email": "mentor@example.test",
+    "version": 1,
+    "is_active": false,
+    "created_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 409 | `MENTOR_HAS_MENTEES` |
+| 404 | `MENTOR_NOT_FOUND` |
+| 404 | `CATEGORY_NOT_FOUND` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestPatchMentor_ChangeCategory_HasMentees dan TestAudit_CategoryChangeCannotRaceEnrollment`. [handler](../app/service/admin_mentor_service.go).
+
+#### Hapus mentor dan akun terkait
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `DELETE /api/v1/admin/mentors/:id` |
+| Akses | Admin dengan `mentor:manage` |
+| Parameter path | ID mentor positif |
+| Status sukses | **204** |
+
+Mentor tanpa enrollment dihapus sebelum akun pengguna, dalam transaksi yang sama.
+
+```powershell
+curl.exe -i -X DELETE "$base/api/v1/admin/mentors/$mentorId" -H "Authorization: Bearer $adminToken" -H "Accept: application/json"
+```
+
+HTTP 204, tanpa body.
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 409 | `MENTOR_HAS_ENROLLMENTS` |
+| 404 | `MENTOR_NOT_FOUND` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestDeleteMentor_HasEnrollments dan TestCategory_CRUDAndRBAC`. [handler](../app/service/admin_mentor_service.go).
+
+### Enrollment
+
+#### Pilih mentor pada kategori
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `POST /api/v1/enrollments` |
+| Akses | Peserta dengan `enrollment:create` |
+| Body | `application/json` |
+| Status sukses | **201** |
+
+Kedua ID integer positif. Periksa kategori, duplikat, mentor aktif, dan kecocokan pilihan. Coba slot pilihan, kemudian fallback menurut sisa terbanyak dan ID terkecil. Commit enrollment, counter, dan outbox secara atomik. Versi kuota tetap.
+
+**Body JSON**
+
+```json
+{
+  "category_id": 1,
+  "mentor_id": 7
+}
+```
+
+```powershell
+$body = @{ category_id=$categoryId; mentor_id=$mentorId } | ConvertTo-Json -Compress
+$body | curl.exe -i -X POST "$base/api/v1/enrollments" -H "Authorization: Bearer $accessToken" -H "Accept: application/json" -H "Content-Type: application/json" --data-binary "@-"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "message": "Pendaftaran mentor berhasil",
+  "data": {
+    "enrollment_id": 5,
+    "category_id": 1,
+    "requested_mentor_id": 7,
+    "mentor": {
+      "id": 7,
+      "name": "Mentor Demo",
+      "remaining_quota": 9
+    },
+    "redirected": false,
+    "created_at": "2026-01-01T00:00:00Z"
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 409 | `CATEGORY_FULL` |
+| 409 | `NO_MENTOR_AVAILABLE` |
+| 409 | `ALREADY_ENROLLED_IN_CATEGORY` |
+| 404 | `CATEGORY_NOT_FOUND` |
+| 404 | `MENTOR_NOT_FOUND` |
+| 422 | `VALIDATION_FAILED` |
+| 400 | `INVALID_JSON` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestEnroll_* dan Compose`. [handler](../app/service/enrollment_service.go).
+
+#### Daftar enrollment sendiri
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/enrollments/mine` |
+| Akses | Peserta dengan `enrollment:read-own` |
+| Kepemilikan | Data terbatas pada subjek JWT. |
+| Status sukses | **200** |
+
+Peserta dibatasi pada subjek JWT. Tidak ada cursor untuk route ini.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/enrollments/mine" -H "Authorization: Bearer $accessToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 5,
+      "category_id": 1,
+      "category_name": "Robotika",
+      "mentor_id": 7,
+      "mentor_name": "Mentor Demo",
+      "requested_mentor_id": 7,
+      "redirected": false,
+      "created_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/enrollment-mine`. [handler](../app/service/enrollment_service.go).
+
+#### Daftar enrollment untuk admin
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/admin/enrollments` |
+| Akses | Admin dengan `enrollment:read-all` |
+| Parameter query | category_id positif, mentor_id positif, limit default 10 maksimum 100, cursor |
+| Status sukses | **200** |
+
+Filter opsional dan cursor created_at/id. Respons mencantumkan peserta, kategori, mentor, dan flag redirected.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/admin/enrollments?category_id=$categoryId&mentor_id=$mentorId&limit=2" -H "Authorization: Bearer $adminToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 5,
+      "category_id": 1,
+      "category_name": "Robotika",
+      "mentor_id": 7,
+      "mentor_name": "Mentor Demo",
+      "requested_mentor_id": 7,
+      "redirected": false,
+      "created_at": "2026-01-01T00:00:00Z",
+      "participant_id": 12,
+      "participant_name": "Peserta Demo",
+      "participant_email": "peserta@example.test"
+    }
+  ],
+  "meta": {
+    "limit": 10,
+    "next_cursor": null,
+    "has_more": false
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 400 | `INVALID_JSON` |
+| 422 | `VALIDATION_FAILED` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/admin-enrollment-list`. [handler](../app/service/enrollment_service.go).
+
+### Notifikasi
+
+#### Daftar notifikasi sendiri
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /api/v1/notifications/mine` |
+| Akses | Mentor, peserta dengan `notification:read-own` |
+| Kepemilikan | Data terbatas pada subjek JWT. |
+| Parameter query | limit default 20 maksimum 20, cursor |
+| Status sukses | **200** |
+
+Hanya notifikasi bagi subjek JWT. Urutan created_at DESC, id DESC. Payload read_at tetap null pada skema aktif dan tidak ada endpoint tandai dibaca.
+
+```powershell
+curl.exe -i -X GET "$base/api/v1/notifications/mine?limit=2" -H "Authorization: Bearer $accessToken" -H "Accept: application/json"
+```
+
+**Respons**
+
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": 3,
+      "user_id": 12,
+      "enrollment_id": 5,
+      "event_type": "enrollment.created",
+      "title": "Pendaftaran mentor berhasil",
+      "body": "Anda terdaftar pada mentor Mentor Demo untuk kategori Robotika.",
+      "read_at": null,
+      "created_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "meta": {
+    "limit": 20,
+    "next_cursor": null,
+    "has_more": false
+  }
+}
+```
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 401 | `UNAUTHORIZED` |
+| 401 | `TOKEN_EXPIRED` |
+| 403 | `FORBIDDEN` |
+| 400 | `INVALID_JSON` |
+| 422 | `VALIDATION_FAILED` |
+| 500 | `INTERNAL_ERROR` |
+
+Tes `TestNotification_* dan Compose`. [handler](../app/service/notification_service.go).
+
+### Swagger
+
+#### Swagger UI dan spesifikasi OpenAPI 2
+
+| Aspek | Kontrak |
+|---|---|
+| Method dan URL | `GET /swagger/*` |
+| Akses | Publik |
+| Parameter path | Sufiks Swagger, misalnya `index.html` atau `doc.json`. |
+| Status sukses | **200** |
+
+SWAGGER_ENABLED=true mendaftarkan wildcard. Coba /swagger/index.html untuk UI dan /swagger/doc.json untuk spesifikasi. Rute dilayani pada root, tanpa /api/v1.
+
+```powershell
+curl.exe -i -X GET "$base/swagger/index.html" -H "Accept: text/html"
+```
+
+**Respons**
+
+```html
+<!DOCTYPE html>
+<html lang="en">…</html>
+```
+
+Cuplikan HTML. Spesifikasi JSON tersedia di `/swagger/doc.json`.
+
+| HTTP | Kode galat relevan |
+|---:|---|
+| 404 | `NOT_FOUND` |
+
+Tes `TestAudit_ReadEndpointsAndSwagger/swagger dan Compose`. [spesifikasi Swagger](swagger.json).
 
 ## BAB VII — PENGUJIAN SISTEM
 
@@ -472,17 +1699,9 @@ LogMailer menyimulasikan pengiriman. Dengan kanal eksternal, kegagalan di antara
 
 ## BAB XI — DEPLOYMENT DAN PANDUAN PENGGUNAAN
 
-Siapkan `.env` dengan nilai lokal sesuai [README](../README.md), lalu jalankan dari root repository.
+Ikuti [README](../README.md) untuk instalasi lokal, Swagger, dan pengujian.
 
-```powershell
-docker compose config --quiet
-docker compose up -d --build --wait
-docker compose ps
-curl.exe -i http://localhost:8080/api/v1/health
-docker compose logs --tail 50 api worker
-```
-
-Atur password seed untuk database lokal sesuai README. Gunakan `SWAGGER_ENABLED=true` dan alamat `/swagger/index.html` untuk melihat Swagger. Untuk native, siapkan PostgreSQL dan Redis, lalu jalankan `go run . -role=api` dan `go run . -role=worker` pada terminal terpisah. Untuk shutdown Compose jalankan `docker compose stop api worker`. Linux atau container Go di README menyediakan toolchain CGO untuk race detector. Untuk salinan database existing yang sudah menerapkan 001–008 atau 001–009, jalankan 010 satu kali setelah backup dan verifikasi versi sesuai Bab IV. Gunakan nama database salinan dan role terotorisasi. Opsi `-f` menggunakan mount migrasi pada container PostgreSQL.
+Untuk salinan database existing yang sudah menerapkan 001–008 atau 001–009, jalankan 010 satu kali setelah backup dan verifikasi versi sesuai Bab IV. Gunakan nama database salinan dan role terotorisasi. Opsi `-f` menggunakan mount migrasi pada container PostgreSQL.
 
 ```powershell
 $dbSalinan = '<database-salinan>'
@@ -511,6 +1730,6 @@ Validasi data historis dan FK pada salinan sebelum menentukan jadwal upgrade liv
 
 ## BAB XIII — KESIMPULAN
 
-**READY untuk deployment lokal dan demonstrasi.** Backend lulus clean start Docker, verifikasi 25 endpoint, dan seluruh regresi wajib. Tiga jalur migrasi yang didukung lulus pada fixture. Dua kasus integritas buruk berakhir dengan rollback sesuai ekspektasi.
+Mentora bisa dipakai untuk demo lokal. Pengujian mencakup 25 endpoint dan pemasangan Docker dari awal. Pada uji 50 request untuk kuota 10, database menyimpan tepat 10 pendaftaran dan 10 event outbox.
 
-Audit menggunakan PostgreSQL dan Redis sementara. Database existing milik tim berstatus NOT RUN. Hasil beban berlaku untuk fixture 50 request. Pengiriman yang terverifikasi berasal dari LogMailer. Tiga dokumen dan Swagger dapat digunakan untuk menjalankan deployment lokal dan memeriksa kontrak API.
+Jalur upgrade diuji pada database sementara. Database milik tim belum dimigrasikan dalam pengujian ini. Pengiriman notifikasi diuji lewat LogMailer.

@@ -1,17 +1,8 @@
 # Mentora
 
-Mentora adalah REST API untuk pemilihan mentor lomba. Peserta memilih mentor dalam sebuah kategori. Sistem menjaga kuota secara atomik dan mengalihkan peserta ke mentor aktif lain dalam kategori yang sama jika pilihan pertama penuh.
+Mentora dipakai untuk daftar bimbingan lomba. Peserta memilih kategori dan mentor. Kalau mentor pilihan penuh, sistem mencari mentor aktif lain di kategori yang sama.
 
-## Fungsi utama
-
-- Registrasi peserta, login JWT, rotasi refresh token, dan logout.
-- Pengelolaan kategori dan mentor oleh admin.
-- Profil mentor, pengelolaan kuota dengan optimistic locking, dan daftar peserta bimbingan.
-- Penelusuran mentor aktif dengan cursor dan ekspor CSV.
-- Enrollment satu mentor per kategori, pengalihan otomatis, dan notifikasi peserta serta mentor melalui outbox, Redis, dan Asynq.
-- Health check PostgreSQL dan Redis serta Swagger UI opsional.
-
-Teknologi utama adalah Go 1.26, Fiber v2, PostgreSQL 16 dengan pgx v5, Redis 7.4, Asynq, JWT HS256, bcrypt, Swagger, dan Docker Compose. Mailer hanya menulis ke log lokal.
+Backend memakai Go dan Fiber, PostgreSQL untuk penyimpanan, serta Redis dan Asynq untuk antrean notifikasi. Pada instalasi lokal, email dicatat ke log.
 
 ## Struktur repository
 
@@ -29,11 +20,11 @@ Teknologi utama adalah Go 1.26, Fiber v2, PostgreSQL 16 dengan pgx v5, Redis 7.4
 
 ## Menjalankan dari instalasi baru
 
-Siapkan Docker Engine atau Docker Desktop dengan Linux containers, Docker Compose v2, dan PowerShell. Go 1.26 diperlukan untuk perintah Go di host, termasuk `tools/hashpw`. Jalankan perintah dari root repository.
+Buka PowerShell di folder repository. Siapkan Docker dengan Linux containers dan Compose v2. Untuk perintah `go` di komputer sendiri, gunakan Go 1.26.
 
 ### 1. Siapkan environment lokal
 
-Contoh berikut membuat `.env` baru dari template dengan password database dan JWT secret acak tanpa menampilkannya. Pertahankan `.env` yang sudah ada dan sesuaikan secara manual bila diperlukan.
+Kalau belum punya `.env`, jalankan blok ini untuk membuatnya dari `.env.example` dengan password database dan JWT secret acak.
 
 ```powershell
 if (Test-Path -LiteralPath .env) { throw '.env sudah tersedia' }
@@ -80,7 +71,6 @@ Remove-Variable inputAdmin,adminPlain,adminHash
 docker compose logs --tail 50 api worker
 docker compose stop api worker
 docker compose up -d --wait api worker
-curl.exe -i "http://localhost:8080/api/v1/health"
 ```
 
 Untuk Go native, siapkan PostgreSQL dan Redis yang dapat dijangkau dari host serta jalankan migrasi terlebih dahulu. API native memakai `APP_PORT`, default `3000`. Jalankan perintah berikut di terminal terpisah, atau gunakan `-role=all` dalam satu proses.
@@ -106,7 +96,7 @@ go tool cover -func=coverage.out
 
 ### Fixture integrasi dan race detector
 
-Pengujian integrasi membutuhkan jaringan Docker khusus tanpa port publik. Fixture meminta alias `mentora-it-postgres` dan `mentora-it-redis`, database induk `mentora_test`, role `mentora_test_runner`, serta marker pada kedua layanan. Setiap tes membuat database anak sendiri, menerapkan 001–010, lalu membersihkannya dengan `t.Cleanup`. Pengujian notifikasi memakai nomor database Redis yang berbeda untuk setiap pipeline.
+Gunakan PostgreSQL dan Redis khusus tes. Perintah berikut menyiapkan jaringan, alias, dan marker yang diperiksa oleh tes. Setiap tes membuat lalu membersihkan database sendiri.
 
 Bila `.env.test` belum ada, jalankan blok persiapan berikut. Bila sudah ada, gunakan nilai yang ada dan periksa bahwa konfigurasi memang milik environment uji.
 
@@ -155,23 +145,18 @@ docker stop "$net-redis" "$net-pg"
 docker network rm $net
 ```
 
-CLI `tools/loadtest` menawarkan `-base-url`, `-n`, `-category`, `-mentor`, dan `-password`. Karena tidak ada `-quota`, `TestEnroll_Load50` menyiapkan satu mentor kuota 10, membuat 50 akun berbeda, dan memanggil handler HTTP produksi dengan PostgreSQL uji. Login serentak dari satu IP tidak menjadi bagian skenario kapasitas tersebut.
+`TestEnroll_Load50` mengirim 50 request dengan kuota 10. Tes ini dipakai karena CLI `tools/loadtest` belum punya opsi `-quota`.
 
 ## Troubleshooting
 
 | Gejala | Pemeriksaan |
 |---|---|
-| Compose menolak konfigurasi | Jalankan `docker compose config --quiet` dan periksa variabel wajib pada `.env`. |
 | Port 8080 sudah terpakai | Periksa layanan lokal yang menempati port dan hentikan hanya layanan yang Anda kelola. |
 | `DB_DOWN` atau `REDIS_DOWN` | Periksa `docker compose ps` dan `docker compose logs --tail 50 postgres redis api`. |
-| Swagger memberi 404 | Periksa `SWAGGER_ENABLED` dan buat ulang kontainer API agar environment baru dimuat. |
-| Migrasi tidak berjalan ulang | Skrip init PostgreSQL hanya berjalan pada volume kosong. Ikuti prosedur upgrade untuk volume lama. |
-| Race test Windows gagal karena GCC atau CGO | Jalankan melalui image Go Linux seperti contoh. |
 | Fixture menolak koneksi | Periksa alias, marker, `DB_NAME`, dan jaringan Docker uji. Mulai ulang hanya Redis uji jika jatah 64 database sudah terpakai. |
 
 ## Referensi
 
-- [Dokumentasi 25 endpoint](docs/API_DOCUMENTATION.md)
-- [Laporan teknis backend](docs/TECHNICAL_REPORT.md)
+- [Laporan teknis](docs/TECHNICAL_REPORT.md) dan [dokumentasi 25 endpoint](docs/TECHNICAL_REPORT.md#bab-vi--dokumentasi-api)
 - [Bukti mutation test M1–M5](tests/mutation/mutation_test.md)
 - [Spesifikasi Swagger](docs/swagger.json)

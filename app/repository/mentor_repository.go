@@ -112,6 +112,49 @@ func (r *MentorRepository) FindByUserID(ctx context.Context, userID int) (model.
 	return m, nil
 }
 
+func (r *MentorRepository) ListCandidates(ctx context.Context, categoryID int) ([]model.Mentor, error) {
+	const q = `
+		SELECT m.id, m.user_id, u.name, u.email, m.category_id, m.bio,
+		       m.quota, m.enrolled_count, m.version, m.is_active,
+		       m.created_at, m.updated_at
+		FROM mentors m
+		JOIN users u ON u.id = m.user_id
+		WHERE m.category_id = $1 AND m.is_active
+		ORDER BY m.id ASC`
+
+	rows, err := r.db.Query(ctx, q, categoryID)
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	defer rows.Close()
+
+	out := make([]model.Mentor, 0)
+	for rows.Next() {
+		var m model.Mentor
+		if err := rows.Scan(
+			&m.ID,
+			&m.UserID,
+			&m.Name,
+			&m.Email,
+			&m.CategoryID,
+			&m.Bio,
+			&m.Quota,
+			&m.EnrolledCount,
+			&m.Version,
+			&m.IsActive,
+			&m.CreatedAt,
+			&m.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (r *MentorRepository) TryIncrement(ctx context.Context, id int) (bool, error) {
 	query := `
 		UPDATE mentors
@@ -168,10 +211,6 @@ func (r *MentorRepository) UpdateQuota(ctx context.Context, id, quota, version i
 	}
 	return model.Mentor{}, ErrQuotaBelowCurrent
 }
-
-// -----------------------------------------------------------------------------
-// Push 5 — Admin Mentor CRUD.
-// -----------------------------------------------------------------------------
 
 func (r *MentorRepository) HasEnrollments(ctx context.Context, mentorID int) (bool, error) {
 	const q = `SELECT EXISTS(SELECT 1 FROM enrollments WHERE mentor_id = $1)`
@@ -345,8 +384,6 @@ func (r *MentorRepository) ListActiveByCategory(
 	return out, nil
 }
 
-// ListMenteesByMentor mengambil daftar peserta yang terdaftar pada mentor tertentu,
-// terurut terbaru lebih dulu menggunakan indeks idx_enrollments_mentor (MD §6.3).
 func (r *MentorRepository) ListMenteesByMentor(ctx context.Context, mentorID int) ([]model.MenteeItem, error) {
 	const q = `
 		SELECT e.id, e.participant_id, u.name, u.email, e.category_id, e.redirected, e.created_at

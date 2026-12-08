@@ -42,7 +42,7 @@ func NewHealthHandler(pingDB Pinger, logger *slog.Logger) fiber.Handler {
 	}
 }
 
-// Register mendaftarkan seluruh rute API v1 (Push 1–7).
+// Register mendaftarkan seluruh rute API v1 (Push 1–8).
 func Register(
 	app *fiber.App,
 	authSvc *service.AuthService,
@@ -52,6 +52,7 @@ func Register(
 	mentorListSvc *service.MentorListService,
 	mentorMenteesSvc *service.MentorMenteesService,
 	enrollmentSvc *service.EnrollmentService,
+	notificationSvc *service.NotificationService,
 	perms *helper.PermissionSet,
 	healthHandler fiber.Handler,
 	jwtSecret, jwtIssuer string,
@@ -119,5 +120,11 @@ func Register(
 
 		adminEnroll := api.Group("/admin/enrollments", requireAuth, middleware.RequirePermission(perms, "enrollment:read-all"))
 		adminEnroll.Get("/", enrollmentSvc.AdminListHandler)
+	}
+
+	// Push 8 — Notifikasi milik pengguna.
+	if notificationSvc != nil && perms != nil {
+		notifications := api.Group("/notifications", requireAuth)
+		notifications.Get("/mine", middleware.RequirePermission(perms, "notification:read-own"), notificationSvc.MineHandler)
 	}
 }

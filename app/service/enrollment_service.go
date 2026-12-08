@@ -21,6 +21,7 @@ type EnrollmentService struct {
 	categoryRepo *repository.CategoryRepository
 	mentorRepo   *repository.MentorRepository
 	enrollRepo   *repository.EnrollmentRepository
+	outboxRepo   *repository.OutboxRepository
 }
 
 func NewEnrollmentService(
@@ -29,6 +30,7 @@ func NewEnrollmentService(
 	categoryRepo *repository.CategoryRepository,
 	mentorRepo *repository.MentorRepository,
 	enrollRepo *repository.EnrollmentRepository,
+	outboxRepo *repository.OutboxRepository,
 ) *EnrollmentService {
 	return &EnrollmentService{
 		txManager:    txManager,
@@ -36,6 +38,7 @@ func NewEnrollmentService(
 		categoryRepo: categoryRepo,
 		mentorRepo:   mentorRepo,
 		enrollRepo:   enrollRepo,
+		outboxRepo:   outboxRepo,
 	}
 }
 
@@ -51,17 +54,26 @@ func (s *EnrollmentService) Enroll(
 		txCategoryRepo := s.categoryRepo.WithTx(tx)
 		txMentorRepo := s.mentorRepo.WithTx(tx)
 		txEnrollRepo := s.enrollRepo.WithTx(tx)
+		var txOutboxRepo *repository.OutboxRepository
+		if s.outboxRepo != nil {
+			txOutboxRepo = s.outboxRepo.WithTx(tx)
+		}
 
 		// 1. Lock baris user peserta untuk menskalakan request ganda dari peserta yang sama.
-		if _, err := txUserRepo.LockForUpdate(ctx, participantID); err != nil {
+		participantUser, err := txUserRepo.LockForUpdate(ctx, participantID)
+		if err != nil {
 			if errors.Is(err, repository.ErrNotFound) {
 				return helper.Unauthorized("UNAUTHORIZED", "pengguna tidak ditemukan")
 			}
 			return helper.InternalError("gagal mengunci data peserta")
 		}
+		if fullUser, err := txUserRepo.FindByID(ctx, participantID); err == nil {
+			participantUser = fullUser
+		}
 
 		// 2. Cek kategori ada.
-		if _, err := txCategoryRepo.FindByID(ctx, req.CategoryID); err != nil {
+		category, err := txCategoryRepo.FindByID(ctx, req.CategoryID)
+		if err != nil {
 			if errors.Is(err, repository.ErrNotFound) {
 				return helper.NotFound("CATEGORY_NOT_FOUND", "kategori tidak ditemukan")
 			}
@@ -137,7 +149,31 @@ func (s *EnrollmentService) Enroll(
 			return helper.InternalError("gagal menyimpan pendaftaran mentor")
 		}
 
-		// Outbox masih stub (no-op) di Push 7; diimplementasikan pada Push 8.
+		if txOutboxRepo != nil {
+			eventType := model.EventEnrollmentConfirmed
+			if enrollment.Redirected {
+				eventType = model.EventEnrollmentRedirected
+			}
+			payload := model.EnrollmentEventPayload{
+				EnrollmentID:        enrollment.ID,
+				ParticipantID:       participantID,
+				ParticipantName:     participantUser.Name,
+				ParticipantEmail:    participantUser.Email,
+				CategoryID:          category.ID,
+				CategoryName:        category.Name,
+				MentorID:            assigned.ID,
+				MentorUserID:        assigned.UserID,
+				MentorName:          assigned.Name,
+				MentorEmail:         assigned.Email,
+				RequestedMentorID:   chosen.ID,
+				RequestedMentorName: chosen.Name,
+				Redirected:          enrollment.Redirected,
+			}
+			if err := txOutboxRepo.Insert(ctx, eventType, "enrollment", enrollment.ID, payload); err != nil {
+				return helper.InternalError("gagal mencatat event outbox")
+			}
+		}
+
 		result = &model.EnrollmentResult{
 			EnrollmentID:      enrollment.ID,
 			CategoryID:        enrollment.CategoryID,
